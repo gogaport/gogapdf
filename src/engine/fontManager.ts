@@ -1,0 +1,212 @@
+import type { FontFamily } from '../types/editor';
+
+export type FontKey =
+  | 'arial-regular'
+  | 'arial-bold'
+  | 'arial-italic'
+  | 'arial-bold-italic'
+  | 'times-regular'
+  | 'times-bold'
+  | 'times-italic'
+  | 'times-bold-italic'
+  | 'modern-regular'
+  | 'modern-bold'
+  | 'modern-italic'
+  | 'modern-bold-italic'
+  | 'georgia-regular'
+  | 'georgia-bold'
+  | 'georgia-italic'
+  | 'georgia-bold-italic'
+  | 'mono-regular'
+  | 'mono-bold'
+  | 'mono-italic'
+  | 'mono-bold-italic';
+
+const FONT_URLS: Record<FontKey, string> = {
+  'arial-regular': './fonts/LiberationSans-Regular.ttf',
+  'arial-bold': './fonts/LiberationSans-Bold.ttf',
+  'arial-italic': './fonts/LiberationSans-Italic.ttf',
+  'arial-bold-italic': './fonts/LiberationSans-BoldItalic.ttf',
+
+  'times-regular': './fonts/LiberationSerif-Regular.ttf',
+  'times-bold': './fonts/LiberationSerif-Bold.ttf',
+  'times-italic': './fonts/LiberationSerif-Italic.ttf',
+  'times-bold-italic': './fonts/LiberationSerif-BoldItalic.ttf',
+
+  'modern-regular': './fonts/NotoSans-Regular.ttf',
+  'modern-bold': './fonts/NotoSans-Bold.ttf',
+  'modern-italic': './fonts/NotoSans-Italic.ttf',
+  'modern-bold-italic': './fonts/NotoSans-BoldItalic.ttf',
+
+  'georgia-regular': './fonts/NotoSerif-Regular.ttf',
+  'georgia-bold': './fonts/NotoSerif-Bold.ttf',
+  'georgia-italic': './fonts/NotoSerif-Italic.ttf',
+  'georgia-bold-italic': './fonts/NotoSerif-BoldItalic.ttf',
+
+  'mono-regular': './fonts/LiberationMono-Regular.ttf',
+  'mono-bold': './fonts/LiberationMono-Bold.ttf',
+  'mono-italic': './fonts/LiberationMono-Italic.ttf',
+  'mono-bold-italic': './fonts/LiberationMono-BoldItalic.ttf',
+};
+
+const fontCache = new Map<FontKey, ArrayBuffer>();
+let measureCanvas: HTMLCanvasElement | null = null;
+
+export function resolveFontKey(
+  family: FontFamily,
+  bold: boolean,
+  italic: boolean
+): FontKey {
+  const variant =
+    bold && italic
+      ? 'bold-italic'
+      : bold
+        ? 'bold'
+        : italic
+          ? 'italic'
+          : 'regular';
+  return `${family}-${variant}` as FontKey;
+}
+
+export function getCssFontFamily(family: FontFamily): string {
+  switch (family) {
+    case 'arial':
+      return "'GogaArial', 'GogaModern', Arial, Helvetica, sans-serif";
+    case 'times':
+      return "'GogaTimes', 'GogaGeorgia', 'Times New Roman', Times, serif";
+    case 'georgia':
+      return "'GogaGeorgia', Georgia, Cambria, serif";
+    case 'mono':
+      return "'GogaMono', 'GogaModern', 'Courier New', Consolas, monospace";
+    default:
+      return "'GogaModern', 'Segoe UI', Roboto, sans-serif";
+  }
+}
+
+export function getFontAscentRatio(family: FontFamily): number {
+  switch (family) {
+    case 'arial':
+      return 0.905;
+    case 'times':
+      return 0.891;
+    case 'mono':
+      return 0.833;
+    case 'georgia':
+      return 0.92;
+    default:
+      return 0.91;
+  }
+}
+
+export async function loadFontBytes(key: FontKey): Promise<ArrayBuffer> {
+  const cached = fontCache.get(key);
+  if (cached) return cached;
+
+  const url = FONT_URLS[key];
+  const res = await fetch(url);
+  if (!res.ok) {
+    throw new Error(`Failed to load font ${key} from ${url}`);
+  }
+  const buffer = await res.arrayBuffer();
+  fontCache.set(key, buffer);
+  return buffer;
+}
+
+/**
+ * Ensure a browser CSS font variant is loaded so canvas text measurement
+ * and inline textarea rendering use the exact TTF metrics immediately.
+ */
+export async function ensureBrowserFontLoaded(
+  family: FontFamily,
+  bold: boolean,
+  italic: boolean
+): Promise<void> {
+  if (typeof document === 'undefined' || !('fonts' in document)) return;
+  const spec = `${italic ? 'italic' : 'normal'} ${bold ? 700 : 400} 16px ${getCssFontFamily(family)}`;
+  try {
+    await document.fonts.load(spec);
+  } catch {
+    // non-fatal
+  }
+}
+
+/**
+ * Measure the natural width (in unscaled pt/px) of text in one of our 5 bundled fonts.
+ */
+export function measureTextWidthInFont(
+  text: string,
+  family: FontFamily,
+  fontSize: number,
+  bold: boolean,
+  italic: boolean
+): number {
+  if (typeof document === 'undefined' || !text) return 0;
+  if (!measureCanvas) {
+    measureCanvas = document.createElement('canvas');
+  }
+  const ctx = measureCanvas.getContext('2d');
+  if (!ctx) return 0;
+  ctx.font = `${italic ? 'italic' : 'normal'} ${bold ? 700 : 400} ${fontSize}px ${getCssFontFamily(family)}`;
+  return ctx.measureText(text).width;
+}
+
+/**
+ * When a PDF font's family is ambiguous (e.g. obfuscated `CIDFont+F1`),
+ * compare rendered string width against our metric-matched candidates
+ * and pick the closest family + subtle letter-spacing calibration.
+ */
+export function calibrateFontAndSpacing(
+  text: string,
+  targetWidth: number,
+  fontSize: number,
+  initialFamily: FontFamily,
+  familyConfidence: 'exact' | 'category' | 'unknown',
+  bold: boolean,
+  italic: boolean
+): { fontFamily: FontFamily; letterSpacing: number } {
+  if (!text || text.trim().length < 2 || targetWidth <= 2) {
+    return { fontFamily: initialFamily, letterSpacing: 0 };
+  }
+
+  let bestFamily = initialFamily;
+  let bestMeasured = measureTextWidthInFont(text, initialFamily, fontSize, bold, italic);
+
+  // If font family was only inferred by generic category or unknown, compare metric fit
+  if (familyConfidence !== 'exact' && initialFamily !== 'mono') {
+    const candidates: FontFamily[] =
+      initialFamily === 'times' || initialFamily === 'georgia'
+        ? ['times', 'georgia']
+        : ['arial', 'modern'];
+
+    let bestErr = Math.abs(bestMeasured - targetWidth);
+    for (const cand of candidates) {
+      const w = measureTextWidthInFont(text, cand, fontSize, bold, italic);
+      if (w <= 0) continue;
+      const err = Math.abs(w - targetWidth);
+      if (err < bestErr) {
+        bestErr = err;
+        bestFamily = cand;
+        bestMeasured = w;
+      }
+    }
+  }
+
+  // Calibrate subtle letter-spacing only if width differs meaningfully (e.g. tracked titles)
+  // while keeping normal text at crisp 0 and never over-squishing glyphs.
+  let letterSpacing = 0;
+  const charGaps = Math.max(1, text.length - 1);
+  if (bestMeasured > 0 && text.length >= 3) {
+    const ratio = targetWidth / bestMeasured;
+    // Only apply tracking adjustment if difference is > 3% and within sane range
+    if (Math.abs(ratio - 1) > 0.03 && ratio > 0.78 && ratio < 1.38) {
+      const rawSpacing = (targetWidth - bestMeasured) / charGaps;
+      const maxNeg = -Math.min(0.45, fontSize * 0.035);
+      const maxPos = Math.min(2.4, fontSize * 0.18);
+      const clamped = Math.max(maxNeg, Math.min(maxPos, rawSpacing));
+      letterSpacing = Math.round(clamped * 20) / 20;
+      if (Math.abs(letterSpacing) < 0.08) letterSpacing = 0;
+    }
+  }
+
+  return { fontFamily: bestFamily, letterSpacing };
+}
