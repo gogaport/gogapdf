@@ -176,7 +176,8 @@ export const FloatingToolbar: React.FC<FloatingToolbarProps> = ({
             docFont.webFontSlug,
             docFont.weight,
             docFont.italic,
-            b.text
+            b.text,
+            docFont.fallbackFamily
           );
         }
         updateTextBlock(
@@ -248,7 +249,8 @@ export const FloatingToolbar: React.FC<FloatingToolbarProps> = ({
               siblingVariant.webFontSlug,
               siblingVariant.weight,
               siblingVariant.italic,
-              b.text
+              b.text,
+              siblingVariant.fallbackFamily
             );
           }
           updateTextBlock(
@@ -270,7 +272,13 @@ export const FloatingToolbar: React.FC<FloatingToolbarProps> = ({
 
       const nextWeight = nextBold ? 700 : 400;
       if (activeSlug) {
-        void ensureWebFontLoaded(activeSlug, nextWeight, nextItalic, b.text);
+        void ensureWebFontLoaded(
+          activeSlug,
+          nextWeight,
+          nextItalic,
+          b.text,
+          b.fontFamily
+        );
       }
       updateTextBlock(
         pageIndex,
@@ -474,7 +482,8 @@ export const FloatingToolbar: React.FC<FloatingToolbarProps> = ({
             docFont.webFontSlug,
             docFont.weight,
             docFont.italic,
-            o.text
+            o.text,
+            docFont.fallbackFamily
           );
         }
         updateOverlay(
@@ -523,7 +532,8 @@ export const FloatingToolbar: React.FC<FloatingToolbarProps> = ({
               siblingVariant.webFontSlug,
               siblingVariant.weight,
               siblingVariant.italic,
-              o.text
+              o.text,
+              siblingVariant.fallbackFamily
             );
           }
           updateOverlay(
@@ -545,7 +555,13 @@ export const FloatingToolbar: React.FC<FloatingToolbarProps> = ({
 
       const nextWeight = nextBold ? 700 : 400;
       if (activeSlug) {
-        void ensureWebFontLoaded(activeSlug, nextWeight, nextItalic, o.text);
+        void ensureWebFontLoaded(
+          activeSlug,
+          nextWeight,
+          nextItalic,
+          o.text,
+          o.fontFamily
+        );
       }
       updateOverlay(
         pageIndex,

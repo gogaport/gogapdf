@@ -102,7 +102,7 @@ export function getResolvedCssFontFamily(
 ): string {
   const baseCss = getCssFontFamily(family);
   if (!docFontId && !webFontSlug) return baseCss;
-  return buildCssFontStack(docFontId, webFontSlug, baseCss, weight, italic);
+  return buildCssFontStack(docFontId, webFontSlug, family, baseCss, weight, italic);
 }
 
 export function getFontAscentRatio(family: FontFamily, docFontId?: string): number {
@@ -138,9 +138,13 @@ export function getExactBaselineOffsetRatio(
   italic: boolean,
   lineHeight: number,
   fallbackAscentRatio: number,
-  fallbackDescentRatio = 0.22
+  fallbackDescentRatio = 0.22,
+  sampleText?: string
 ): number {
-  const cacheKey = `${cssFontFamily}|${weight}|${italic ? 1 : 0}|${lineHeight}`;
+  // Use the block's first visible glyph when available so subsetted FontFaces with
+  // narrow unicodeRange (e.g. digits-only or Cyrillic-only) measure their real font box
+  const probe = (sampleText?.replace(/\s+/g, '').slice(0, 4) || 'Hxg0');
+  const cacheKey = `${cssFontFamily}|${weight}|${italic ? 1 : 0}|${lineHeight}|${probe.charCodeAt(0) || 0}`;
   const cached = baselineCache.get(cacheKey);
   if (cached !== undefined) return cached;
 
@@ -156,7 +160,7 @@ export function getExactBaselineOffsetRatio(
       if (ctx) {
         const testSize = 100;
         ctx.font = `${italic ? 'italic' : 'normal'} ${weight} ${testSize}px ${cssFontFamily}`;
-        const m = ctx.measureText('Hxg0');
+        const m = ctx.measureText(probe);
         if (
           typeof m.fontBoundingBoxAscent === 'number' &&
           typeof m.fontBoundingBoxDescent === 'number' &&

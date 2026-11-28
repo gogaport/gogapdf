@@ -13,6 +13,8 @@
  *     to the embedded PDF font + local bundled TTFs.
  */
 
+import type { FontFamily } from '../types/editor';
+
 export interface FontsourceMeta {
   id: string;
   family: string;
@@ -34,7 +36,8 @@ export interface LoadedWebSubset {
 
 const KNOWN_ALIAS_TO_SLUG: Array<[RegExp, string]> = [
   // Exact popular Google / Web / UI fonts
-  [/^inter(?:\s|$)/i, 'inter'],
+  [/^inter[\s_-]?tight/i, 'inter-tight'],
+  [/^inter(?:[\s_-]?(?:ui|display|text|var|variable))?(?:\s|$)/i, 'inter'],
   [/^plus[\s_-]?jakarta[\s_-]?sans/i, 'plus-jakarta-sans'],
   [/^dm[\s_-]?sans/i, 'dm-sans'],
   [/^dm[\s_-]?mono/i, 'dm-mono'],
@@ -53,6 +56,7 @@ const KNOWN_ALIAS_TO_SLUG: Array<[RegExp, string]> = [
   [/^pt[\s_-]?sans/i, 'pt-sans'],
   [/^pt[\s_-]?serif/i, 'pt-serif'],
   [/^pt[\s_-]?mono/i, 'pt-mono'],
+  [/^pt[\s_-]?root/i, 'inter'],
   [/^nunito[\s_-]?sans/i, 'nunito-sans'],
   [/^nunito(?:\s|$)/i, 'nunito'],
   [/^rubik(?:\s|$)/i, 'rubik'],
@@ -107,23 +111,28 @@ const KNOWN_ALIAS_TO_SLUG: Array<[RegExp, string]> = [
   [/^cousine/i, 'cousine'],
   [/^carlito/i, 'carlito'],
   [/^caladea/i, 'caladea'],
+  [/^bebas[\s_-]?neue/i, 'bebas-neue'],
 
   // Proprietary Office / OS / Brand fonts -> exact metric or closest open-source match
   [/^calibri/i, 'carlito'],
   [/^cambria/i, 'caladea'],
-  [/^arial|helvetica|nimbus[\s_-]?sans|free[\s_-]?sans|swiss/i, 'arimo'],
-  [/^times|nimbus[\s_-]?roman|free[\s_-]?serif/i, 'tinos'],
+  [/^aptos/i, 'inter'],
+  [/^corbel|^candara/i, 'open-sans'],
+  [/^constantia/i, 'noto-serif'],
+  [/^arial|helvetica|neue[\s_-]?haas|nimbus[\s_-]?sans|free[\s_-]?sans|swiss|pragmatica|helios|univers|franklin[\s_-]?gothic/i, 'arimo'],
+  [/^times|nimbus[\s_-]?roman|free[\s_-]?serif|century[\s_-]?schoolbook/i, 'tinos'],
   [/^courier|nimbus[\s_-]?mono|free[\s_-]?mono/i, 'cousine'],
-  [/^sf[\s_-]?pro|san[\s_-]?francisco|apple[\s_-]?system|segoe[\s_-]?ui/i, 'inter'],
+  [/^sf[\s_-]?(?:pro|ui|compact|display|text)|san[\s_-]?francisco|apple[\s_-]?system|segoe[\s_-]?ui/i, 'inter'],
+  [/^yandex[\s_-]?sans|tinkoff[\s_-]?sans|vk[\s_-]?sans|sber[\s_-]?sans|graphik|interstate/i, 'inter'],
   [/^verdana|tahoma|lucida[\s_-]?sans|lucida[\s_-]?grande/i, 'open-sans'],
-  [/^trebuchet/i, 'fira-sans'],
+  [/^trebuchet|optima/i, 'fira-sans'],
   [/^georgia/i, 'lora'],
   [/^garamond/i, 'eb-garamond'],
-  [/^palatino|book[\s_-]?antiqua|minion/i, 'crimson-pro'],
+  [/^palatino|book[\s_-]?antiqua|minion|didot|bodoni/i, 'crimson-pro'],
   [/^baskerville/i, 'libre-baskerville'],
-  [/^proxima[\s_-]?nova|avenir|gotham|circular|gilroy|futura|century[\s_-]?gothic/i, 'plus-jakarta-sans'],
+  [/^proxima[\s_-]?nova|avenir|gotham|circular|gilroy|futura|century[\s_-]?gothic|tt[\s_-]?norms|circe|museo[\s_-]?sans|gt[\s_-]?walsheim|cera[\s_-]?pro|euclid|brandon|geometria/i, 'plus-jakarta-sans'],
   [/^myriad|frutiger|gill[\s_-]?sans/i, 'source-sans-3'],
-  [/^din(?:[\s_-]?pro)?\b|bahnschrift/i, 'barlow'],
+  [/^din(?:[\s_-]?(?:pro|next))?\b|bahnschrift/i, 'barlow'],
   [/^consolas|menlo|monaco|lucida[\s_-]?console/i, 'jetbrains-mono'],
   [/^deja[\s_-]?vu[\s_-]?sans[\s_-]?mono/i, 'jetbrains-mono'],
   [/^deja[\s_-]?vu[\s_-]?serif/i, 'noto-serif'],
@@ -134,8 +143,9 @@ const OBFUSCATED_NAME_RE =
   /^(?:cidfont|tt\d+|f\d+|g_d\d+_f\d+|font\d+|c\d+_\d+|t\d+|subset|unknown|unnamed|pdf|xobject)/i;
 
 const metaCache = new Map<string, Promise<FontsourceMeta | null>>();
+const notFoundSlugs = new Set<string>();
 const subsetBytesCache = new Map<string, Promise<Uint8Array | null>>();
-const registeredFaces = new Set<string>();
+const registeringFaces = new Map<string, Promise<void>>();
 const loadedSubsetsByVariant = new Map<string, Map<string, LoadedWebSubset>>();
 
 const listeners = new Set<() => void>();
@@ -156,6 +166,45 @@ function notifyWebFontLoaded() {
 }
 
 /**
+ * Pick a verified weight-rich Fontsource companion slug (full Latin + Cyrillic + symbols)
+ * matching the font category when the original PDF font name is proprietary / 404 / obfuscated.
+ */
+export function getCategoryFallbackWebSlug(
+  family: FontFamily,
+  weight = 400
+): string {
+  switch (family) {
+    case 'mono':
+      return 'jetbrains-mono';
+    case 'georgia':
+      return 'noto-serif';
+    case 'times':
+      return weight === 400 || weight === 700 ? 'tinos' : 'noto-serif';
+    case 'arial':
+      return weight >= 400 && weight <= 700 ? 'arimo' : 'inter';
+    default:
+      return 'inter';
+  }
+}
+
+/**
+ * Resolve the effective Fontsource slug for CSS & PDF export:
+ * if a proprietary slug already returned HTTP 404 from Fontsource, transparently
+ * redirect to the verified weight-rich category companion slug.
+ */
+export function resolveEffectiveWebSlug(
+  slug: string | null | undefined,
+  fallbackFamily: FontFamily,
+  weight = 400
+): string | null {
+  if (!slug) return null;
+  if (notFoundSlugs.has(slug)) {
+    return getCategoryFallbackWebSlug(fallbackFamily, weight);
+  }
+  return slug;
+}
+
+/**
  * Strip PDF subset prefix (e.g. "ABCDEF+"), trailing numeric suffixes ("-9742"),
  * optical-size tags ("_18pt"), and style/weight suffixes to get a clean family name.
  */
@@ -164,8 +213,8 @@ export function extractBaseFamilyName(rawName: string): string {
   let name = rawName.trim();
   // Strip 6-letter subset prefix e.g. "ABCDEF+Inter-SemiBold"
   name = name.replace(/^[A-Z]{6}\+/, '');
-  // Strip trailing random numeric ID from pdf-lib/subsetters e.g. "NotoSans-Bold-9742"
-  name = name.replace(/[-_]\d{3,6}$/, '');
+  // Strip trailing random numeric IDs from pdf-lib/subsetters e.g. "NotoSans-Bold-9742" or "Inter-SemiBold-7720-3800"
+  name = name.replace(/(?:[-_]\d{3,6})+$/, '');
   // Strip optical size markers e.g. "Inter_18pt-SemiBold" or "Inter 24pt"
   name = name.replace(/[\s_-]?\d{1,2}pt\b/gi, '');
   // Strip PostScript foundry suffixes at the end
@@ -237,9 +286,26 @@ export function detectNeededSubsets(text: string): string[] {
   const subsets = new Set<string>(['latin']);
   for (let i = 0; i < text.length; i++) {
     const code = text.charCodeAt(i);
-    if (code >= 0x0400 && code <= 0x052f) {
+    if (
+      (code >= 0x0400 && code <= 0x045f) ||
+      code === 0x0490 ||
+      code === 0x0491 ||
+      code === 0x04b0 ||
+      code === 0x04b1 ||
+      code === 0x2116 // №
+    ) {
       subsets.add('cyrillic');
-    } else if ((code >= 0x0100 && code <= 0x024f) || (code >= 0x1e00 && code <= 0x1eff)) {
+    } else if (
+      (code >= 0x0460 && code <= 0x052f) ||
+      code === 0x20b4 // ₴
+    ) {
+      subsets.add('cyrillic-ext');
+    } else if (
+      (code >= 0x0100 && code <= 0x02ff) ||
+      (code >= 0x1e00 && code <= 0x1eff) ||
+      (code >= 0x20a0 && code <= 0x20cf && code !== 0x20ac) || // ₽, ₸, etc.
+      code === 0x2113
+    ) {
       subsets.add('latin-ext');
     } else if (code >= 0x0370 && code <= 0x03ff) {
       subsets.add('greek');
@@ -252,8 +318,11 @@ export function detectNeededSubsets(text: string): string[] {
   return Array.from(subsets);
 }
 
-async function fetchWithTimeout(url: string, timeoutMs: number): Promise<Response | null> {
-  if (typeof fetch !== 'function') return null;
+async function fetchWithTimeout(
+  url: string,
+  timeoutMs: number
+): Promise<{ res: Response | null; status: number }> {
+  if (typeof fetch !== 'function') return { res: null, status: 0 };
   const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
   const timer = ctrl ? setTimeout(() => ctrl.abort(), timeoutMs) : null;
   try {
@@ -261,9 +330,9 @@ async function fetchWithTimeout(url: string, timeoutMs: number): Promise<Respons
       mode: 'cors',
       signal: ctrl?.signal,
     });
-    return res.ok ? res : null;
+    return { res: res.ok ? res : null, status: res.status };
   } catch {
-    return null;
+    return { res: null, status: 0 };
   } finally {
     if (timer) clearTimeout(timer);
   }
@@ -274,14 +343,20 @@ export function fetchFontsourceMeta(slug: string): Promise<FontsourceMeta | null
   if (existing) return existing;
 
   const promise = (async (): Promise<FontsourceMeta | null> => {
-    const res = await fetchWithTimeout(
+    const { res, status } = await fetchWithTimeout(
       `https://api.fontsource.org/v1/fonts/${encodeURIComponent(slug)}`,
       4500
     );
-    if (!res) return null;
+    if (!res) {
+      if (status === 404) {
+        notFoundSlugs.add(slug);
+      }
+      return null;
+    }
     try {
       const json = (await res.json()) as FontsourceMeta;
       if (!json || !Array.isArray(json.weights) || json.weights.length === 0) {
+        notFoundSlugs.add(slug);
         return null;
       }
       return json;
@@ -330,7 +405,7 @@ async function fetchSubsetTtfBytes(
     `https://cdn.jsdelivr.net/fontsource/fonts/${encodeURIComponent(slug)}@latest/${subset}-${actualWeight}-${actualStyle}.ttf`;
 
   const promise = (async (): Promise<Uint8Array | null> => {
-    const res = await fetchWithTimeout(url, 6000);
+    const { res } = await fetchWithTimeout(url, 6000);
     if (!res) return null;
     try {
       const buf = await res.arrayBuffer();
@@ -349,17 +424,36 @@ async function fetchSubsetTtfBytes(
 /**
  * Ensure exact static TTF subset(s) for `(slug, weight, italic)` covering `text`
  * are downloaded, cached for `pdf-lib` export, and registered in `document.fonts`.
+ * If `slug` is not on Fontsource (404) and `fallbackFamily` is given, transparently
+ * loads the verified weight-rich category companion so missing glyphs match exact weight.
  * Returns true if at least one subset loaded. Never throws.
  */
 export async function ensureWebFontLoaded(
   slug: string | null | undefined,
   weight: number,
   italic: boolean,
-  sampleText = ''
+  sampleText = '',
+  fallbackFamily?: FontFamily
 ): Promise<boolean> {
   if (!slug) return false;
   const normWeight = Math.min(900, Math.max(100, Math.round(weight / 100) * 100));
-  const meta = await fetchFontsourceMeta(slug);
+
+  let targetSlug = fallbackFamily
+    ? resolveEffectiveWebSlug(slug, fallbackFamily, normWeight) ?? slug
+    : slug;
+
+  let meta = await fetchFontsourceMeta(targetSlug);
+  if (!meta && fallbackFamily && notFoundSlugs.has(targetSlug)) {
+    const fbSlug = getCategoryFallbackWebSlug(fallbackFamily, normWeight);
+    if (fbSlug !== targetSlug) {
+      targetSlug = fbSlug;
+      meta = await fetchFontsourceMeta(targetSlug);
+      if (meta) {
+        // Notify UI immediately so CSS font stack switches from 404 slug to category companion
+        notifyWebFontLoaded();
+      }
+    }
+  }
   if (!meta) return false;
 
   const chosenWeight = pickClosestWeight(meta.weights, normWeight);
@@ -376,52 +470,60 @@ export async function ensureWebFontLoaded(
     availableWanted.push(meta.subsets[0]);
   }
 
-  const vKey = variantCacheKey(slug, normWeight, italic);
+  const vKey = variantCacheKey(targetSlug, normWeight, italic);
   let variantMap = loadedSubsetsByVariant.get(vKey);
   if (!variantMap) {
     variantMap = new Map();
     loadedSubsetsByVariant.set(vKey, variantMap);
   }
 
-  const cssFamily = getWebFontCssFamily(slug, normWeight, italic);
+  const cssFamily = getWebFontCssFamily(targetSlug, normWeight, italic);
   let newlyLoaded = false;
 
   await Promise.all(
     availableWanted.map(async (subset) => {
-      if (variantMap!.has(subset)) return;
-      const bytes = await fetchSubsetTtfBytes(
-        slug,
-        chosenWeight,
-        chosenStyle,
-        subset,
-        meta
-      );
-      if (!bytes) return;
+      const faceKey = `${cssFamily}:${subset}`;
+      if (!variantMap!.has(subset)) {
+        const bytes = await fetchSubsetTtfBytes(
+          targetSlug,
+          chosenWeight,
+          chosenStyle,
+          subset,
+          meta!
+        );
+        if (!bytes) return;
 
-      const unicodeRange = meta.unicodeRange?.[subset];
-      variantMap!.set(subset, { subset, bytes, unicodeRange });
-      newlyLoaded = true;
+        const unicodeRange = meta!.unicodeRange?.[subset];
+        variantMap!.set(subset, { subset, bytes, unicodeRange });
+        newlyLoaded = true;
+      }
 
-      // Register in browser FontFaceSet for live 1:1 inline editing
+      const entry = variantMap!.get(subset);
+      if (!entry) return;
+
+      // Register in browser FontFaceSet for live 1:1 inline editing (deduplicated Promise)
       if (typeof document !== 'undefined' && typeof FontFace !== 'undefined') {
-        const faceKey = `${cssFamily}:${subset}`;
-        if (!registeredFaces.has(faceKey)) {
-          registeredFaces.add(faceKey);
-          try {
-            const desc: FontFaceDescriptors = {
-              weight: '100 900',
-              style: italic ? 'italic' : 'normal',
-            };
-            if (unicodeRange) {
-              desc.unicodeRange = unicodeRange;
+        let regPromise = registeringFaces.get(faceKey);
+        if (!regPromise) {
+          regPromise = (async () => {
+            try {
+              const desc: FontFaceDescriptors = {
+                weight: '100 900',
+                style: italic ? 'italic' : 'normal',
+              };
+              if (entry.unicodeRange) {
+                desc.unicodeRange = entry.unicodeRange;
+              }
+              const face = new FontFace(cssFamily, entry.bytes.slice(), desc);
+              await face.load();
+              document.fonts.add(face);
+            } catch {
+              // Browser rejected font face; bytes remain cached or skipped safely
             }
-            const face = new FontFace(cssFamily, bytes.slice(), desc);
-            await face.load();
-            document.fonts.add(face);
-          } catch {
-            // Browser rejected font face; bytes remain cached or skipped safely
-          }
+          })();
+          registeringFaces.set(faceKey, regPromise);
         }
+        await regPromise;
       }
     })
   );
@@ -439,10 +541,14 @@ export async function ensureWebFontLoaded(
 export function getLoadedWebFontSubsets(
   slug: string | null | undefined,
   weight: number,
-  italic: boolean
+  italic: boolean,
+  fallbackFamily?: FontFamily
 ): LoadedWebSubset[] {
-  if (!slug) return [];
-  const vKey = variantCacheKey(slug, weight, italic);
+  const effective = fallbackFamily
+    ? resolveEffectiveWebSlug(slug, fallbackFamily, weight)
+    : slug ?? null;
+  if (!effective) return [];
+  const vKey = variantCacheKey(effective, weight, italic);
   const map = loadedSubsetsByVariant.get(vKey);
   if (!map || map.size === 0) return [];
   // Prefer latin first, then cyrillic, then latin-ext, then others
@@ -457,10 +563,14 @@ export function getLoadedWebFontSubsets(
 export function isWebFontVariantReady(
   slug: string | null | undefined,
   weight: number,
-  italic: boolean
+  italic: boolean,
+  fallbackFamily?: FontFamily
 ): boolean {
-  if (!slug) return false;
-  const vKey = variantCacheKey(slug, weight, italic);
+  const effective = fallbackFamily
+    ? resolveEffectiveWebSlug(slug, fallbackFamily, weight)
+    : slug ?? null;
+  if (!effective) return false;
+  const vKey = variantCacheKey(effective, weight, italic);
   const map = loadedSubsetsByVariant.get(vKey);
   return Boolean(map && map.size > 0);
 }

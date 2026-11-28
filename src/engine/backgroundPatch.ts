@@ -355,6 +355,38 @@ export function measureVisualBoldness(
 }
 
 /**
+ * Estimate numeric CSS font weight (400 / 500 / 600 / 700) from visual stroke measurements.
+ * Uses relative contrast against the page's regular baseline when available so variable
+ * Type3 fonts (e.g. Chrome Print-to-PDF Inter 400/500/600/700) recover accurate weights.
+ */
+export function estimateVisualWeight(
+  metrics: VisualBoldMetrics,
+  pageBaselineStem?: number
+): number {
+  if (metrics.samples < 6) return 400;
+
+  if (pageBaselineStem && pageBaselineStem > 0.055) {
+    const rel = metrics.stemRatio / pageBaselineStem;
+    if ((rel >= 1.44 && metrics.inkDensity >= 0.37) || (metrics.stemRatio >= 0.145 && metrics.inkDensity >= 0.36)) {
+      return 700;
+    }
+    if ((rel >= 1.28 && metrics.inkDensity >= 0.35) || (metrics.stemRatio >= 0.123 && metrics.inkDensity >= 0.38)) {
+      return 600;
+    }
+    if (rel >= 1.14 && metrics.inkDensity >= 0.32) {
+      return 500;
+    }
+    return 400;
+  }
+
+  // Absolute fallback when no regular baseline exists on the page
+  if (metrics.stemRatio >= 0.142 && metrics.inkDensity >= 0.36) return 700;
+  if (metrics.stemRatio >= 0.123 && metrics.inkDensity >= 0.39) return 700;
+  if (metrics.stemRatio >= 0.115 && metrics.inkDensity >= 0.36) return 600;
+  return 400;
+}
+
+/**
  * Decide whether visual measurements indicate a bold typeface.
  * Optionally uses the page's lightest regular baseline for relative contrast.
  */
@@ -362,20 +394,7 @@ export function isVisuallyBold(
   metrics: VisualBoldMetrics,
   pageBaselineStem?: number
 ): boolean {
-  if (metrics.samples < 6) return false;
-  // Strong absolute bold signature
-  if (metrics.stemRatio >= 0.123 && metrics.inkDensity >= 0.39) return true;
-  if (metrics.stemRatio >= 0.145 && metrics.inkDensity >= 0.35) return true;
-  // Relative contrast vs regular body text on the same page
-  if (
-    pageBaselineStem &&
-    pageBaselineStem > 0.06 &&
-    metrics.stemRatio >= pageBaselineStem * 1.34 &&
-    metrics.inkDensity >= 0.37
-  ) {
-    return true;
-  }
-  return false;
+  return estimateVisualWeight(metrics, pageBaselineStem) >= 600;
 }
 
 /**

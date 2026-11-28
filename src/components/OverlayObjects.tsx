@@ -263,13 +263,18 @@ const OverlayItemView: React.FC<OverlayItemViewProps> = React.memo(
           );
           const hasNativeWeight =
             Boolean(docFont?.hasEmbeddedData) ||
-            isWebFontVariantReady(effectiveWebSlug, effectiveWeight, item.italic);
+            isWebFontVariantReady(
+              effectiveWebSlug,
+              effectiveWeight,
+              item.italic,
+              item.fontFamily
+            );
           const textCss: React.CSSProperties = {
             fontFamily: resolvedCss,
             fontSize: `${item.fontSize * scale}px`,
             fontWeight: effectiveWeight,
             fontStyle: item.italic ? 'italic' : 'normal',
-            fontSynthesis: hasNativeWeight ? 'none' : undefined,
+            fontSynthesis: hasNativeWeight ? 'style' : undefined,
             lineHeight: 1.24,
             color: item.color,
           };
@@ -302,7 +307,8 @@ const OverlayItemView: React.FC<OverlayItemViewProps> = React.memo(
                         effectiveWebSlug,
                         effectiveWeight,
                         item.italic,
-                        val
+                        val,
+                        item.fontFamily
                       );
                     }
                     const linesCount = val.split('\n').length;

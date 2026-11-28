@@ -134,6 +134,17 @@ function measureWidthInChain(
 }
 
 /**
+ * Sanitize control & zero-width characters that never exist in TTF cmaps
+ * so pasted tabs / BOM / zero-width spaces never render as `.notdef` tofu boxes in PDFs.
+ */
+function sanitizePdfText(text: string): string {
+  return text
+    .replace(/\r/g, '')
+    .replace(/\t/g, '    ')
+    .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f\u00ad\u200b-\u200d\ufeff]/g, '');
+}
+
+/**
  * Word-wrap a paragraph to match CSS `white-space: pre-wrap; word-break: break-word`
  * for FreeText overlay boxes so screen preview and exported PDF match 1:1.
  */
@@ -143,7 +154,7 @@ function wrapTextLines(
   fontSize: number,
   maxWidth?: number
 ): string[] {
-  const rawParagraphs = text.replace(/\r/g, '').split('\n');
+  const rawParagraphs = sanitizePdfText(text).split('\n');
   if (!maxWidth || maxWidth <= 10) return rawParagraphs;
 
   const result: string[] = [];
@@ -256,7 +267,7 @@ function drawLineWithFontChain(
       rotate: rotAngle,
     });
     const segW = seg.entry.font.widthOfTextAtSize(seg.text, fontSize);
-    curX += segW + seg.text.length * letterSpacing;
+    curX += segW + Array.from(seg.text).length * letterSpacing;
   }
 }
 
@@ -465,6 +476,7 @@ export async function exportEditedPdf({
     italic: boolean;
   }): Promise<LoadedFontEntry[]> => {
     const chain: LoadedFontEntry[] = [];
+    const cleanText = sanitizePdfText(params.text);
     const docFont = getDocumentFont(params.docFontId);
 
     // Tier 1: Exact embedded PDF font (and any multi-page sibling subsets)
@@ -472,9 +484,9 @@ export async function exportEditedPdf({
       const primaryDoc = await getEmbeddedDocFont(docFont);
       if (primaryDoc) chain.push(primaryDoc);
 
-      if (getUncoveredCodePoints(params.text, chain).size > 0) {
+      if (getUncoveredCodePoints(cleanText, chain).size > 0) {
         for (const sib of getSiblingDocumentFonts(docFont)) {
-          const missing = getUncoveredCodePoints(params.text, chain);
+          const missing = getUncoveredCodePoints(cleanText, chain);
           if (missing.size === 0) break;
           let sibHelps = false;
           for (const cp of missing) {
@@ -492,23 +504,26 @@ export async function exportEditedPdf({
     }
 
     // Tier 2: Exact matched Fontsource companion TTFs at exact numeric weight (e.g. Inter 500/600)
+    // Automatically falls back to the verified weight-rich category companion if a proprietary slug 404s.
     const effectiveSlug = params.webFontSlug ?? docFont?.webFontSlug;
-    if (effectiveSlug && (chain.length === 0 || getUncoveredCodePoints(params.text, chain).size > 0)) {
+    if (effectiveSlug && (chain.length === 0 || getUncoveredCodePoints(cleanText, chain).size > 0)) {
       await ensureWebFontLoaded(
         effectiveSlug,
         params.fontWeight,
         params.italic,
-        params.text
+        cleanText,
+        params.fontFamily
       );
       const subsets = getLoadedWebFontSubsets(
         effectiveSlug,
         params.fontWeight,
-        params.italic
+        params.italic,
+        params.fontFamily
       );
       for (const sub of subsets) {
-        const missing = getUncoveredCodePoints(params.text, chain);
+        const missing = getUncoveredCodePoints(cleanText, chain);
         if (chain.length > 0 && missing.size === 0) break;
-        const wKey = `${effectiveSlug}:${params.fontWeight}:${params.italic ? 'i' : 'n'}:${sub.subset}`;
+        const wKey = `${effectiveSlug}:${params.fontFamily}:${params.fontWeight}:${params.italic ? 'i' : 'n'}:${sub.subset}`;
         const embWeb = await getEmbeddedWebSubset(wKey, sub.bytes);
         if (embWeb) {
           // Only append subset if chain is empty or it actually covers at least one missing char
@@ -527,7 +542,7 @@ export async function exportEditedPdf({
     }
 
     // Tier 3: Bundled local TTF (always available 100% offline)
-    if (chain.length === 0 || getUncoveredCodePoints(params.text, chain).size > 0) {
+    if (chain.length === 0 || getUncoveredCodePoints(cleanText, chain).size > 0) {
       const bundled = await getBundledFont(
         params.fontFamily,
         params.bold,
@@ -540,7 +555,7 @@ export async function exportEditedPdf({
     if (
       params.fontFamily !== 'modern' &&
       params.fontFamily !== 'georgia' &&
-      getUncoveredCodePoints(params.text, chain).size > 0
+      getUncoveredCodePoints(cleanText, chain).size > 0
     ) {
       const fbFamily: FontFamily =
         params.fontFamily === 'times' ? 'georgia' : 'modern';

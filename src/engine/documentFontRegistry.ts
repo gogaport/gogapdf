@@ -3,13 +3,16 @@ import { formatWeightLabel, type InspectedFontStyle } from './fontInspector';
 import { rebuildEmbeddedSfnt } from './sfntRebuilder';
 import {
   ensureWebFontLoaded,
+  getCategoryFallbackWebSlug,
   getWebFontCssFamily,
+  resolveEffectiveWebSlug,
   resolveWebFontSlug,
 } from './webFontLoader';
 
 export interface DocumentFontEntry extends DocumentFontInfo {
   sfntBytes: Uint8Array | null;
   charset: Set<number>;
+  unicodeRange: string;
   ascentRatio: number;
   descentRatio: number;
   fontFace: FontFace | null;
@@ -44,7 +47,8 @@ export async function registerDocumentFont(
         existing.webFontSlug,
         existing.weight,
         existing.italic,
-        sampleText
+        sampleText,
+        existing.fallbackFamily
       );
     }
     return existing;
@@ -62,10 +66,16 @@ export async function registerDocumentFont(
     typeof FontFace !== 'undefined'
   ) {
     try {
-      const face = new FontFace(cssFamily, rebuilt.sfntBytes.slice(), {
+      const descriptors: FontFaceDescriptors = {
         weight: '100 900',
         style: inspected.italic ? 'italic' : 'normal',
-      });
+      };
+      // Restrict the browser shaper strictly to validated outlines so missing/stripped chars
+      // NEVER touch this subset face and fall straight through to the full-charset companion!
+      if (rebuilt.unicodeRange) {
+        descriptors.unicodeRange = rebuilt.unicodeRange;
+      }
+      const face = new FontFace(cssFamily, rebuilt.sfntBytes.slice(), descriptors);
       await face.load();
       document.fonts.add(face);
       fontFace = face;
@@ -84,9 +94,7 @@ export async function registerDocumentFont(
   // If font name was obfuscated but weight is non-standard (300/500/600/800),
   // pick a clean weight-rich companion slug so missing glyphs match exact stroke weight
   if (!webFontSlug && ![400, 700].includes(inspected.exactWeight)) {
-    if (inspected.family === 'mono') webFontSlug = 'jetbrains-mono';
-    else if (inspected.family === 'times' || inspected.family === 'georgia') webFontSlug = 'noto-serif';
-    else webFontSlug = 'inter';
+    webFontSlug = getCategoryFallbackWebSlug(inspected.family, inspected.exactWeight);
   }
 
   let displayName = inspected.displayName;
@@ -113,6 +121,7 @@ export async function registerDocumentFont(
     glyphCount: rebuilt?.glyphCount ?? 0,
     sfntBytes: rebuilt?.sfntBytes ?? null,
     charset: rebuilt?.charset ?? new Set<number>(),
+    unicodeRange: rebuilt?.unicodeRange ?? '',
     ascentRatio: rebuilt?.ascentRatio ?? 0.89,
     descentRatio: rebuilt?.descentRatio ?? 0.22,
     fontFace,
@@ -121,13 +130,15 @@ export async function registerDocumentFont(
   entriesById.set(id, entry);
 
   // Kick off companion full-charset web font download in background (non-blocking for instant render!)
-  // When it finishes, webFontLoader notifies subscribers to re-render missing glyphs cleanly.
+  // If the primary slug gets HTTP 404 (proprietary font), ensureWebFontLoaded automatically
+  // loads the weight-rich category companion and notifies subscribers to re-render.
   if (entry.webFontSlug) {
     void ensureWebFontLoaded(
       entry.webFontSlug,
       entry.weight,
       entry.italic,
-      sampleText
+      sampleText,
+      entry.fallbackFamily
     );
   }
 
@@ -136,7 +147,7 @@ export async function registerDocumentFont(
 
 /**
  * Update a document font's weight/label if visual stroke-thickness analysis refined it
- * (e.g. an obfuscated font name detected as visually Bold).
+ * (e.g. an obfuscated font name or Chrome Type3 variable font detected as Medium/SemiBold/Bold).
  */
 export function refineDocumentFontStyle(
   id: string,
@@ -152,8 +163,17 @@ export function refineDocumentFontStyle(
       const wTag = formatWeightLabel(weight, entry.italic);
       entry.displayName = wTag ? `${entry.baseFamilyName} ${wTag}` : entry.baseFamilyName;
     }
+    if (!entry.webFontSlug && ![400, 700].includes(weight)) {
+      entry.webFontSlug = getCategoryFallbackWebSlug(fallbackFamily, weight);
+    }
     if (entry.webFontSlug) {
-      void ensureWebFontLoaded(entry.webFontSlug, weight, entry.italic);
+      void ensureWebFontLoaded(
+        entry.webFontSlug,
+        weight,
+        entry.italic,
+        '',
+        fallbackFamily
+      );
     }
   }
 }
@@ -252,13 +272,14 @@ export function listDocumentFontsForUi(): DocumentFontInfo[] {
 
 /**
  * Build the complete CSS `font-family` fallback stack for an editable text block:
- *   1) Exact embedded PDF font (plus multi-page sibling subsets)
- *   2) Exact matched Fontsource companion web font at exact numeric weight
+ *   1) Exact embedded PDF font (plus multi-page sibling subsets, strictly unicodeRange-gated)
+ *   2) Exact matched Fontsource companion web font at exact numeric weight (auto-fallback on 404)
  *   3) Bundled local TTF family fallback
  */
 export function buildCssFontStack(
   docFontId: string | undefined,
   webFontSlug: string | null | undefined,
+  fallbackFamily: FontFamily,
   fallbackCss: string,
   weight: number,
   italic: boolean
@@ -273,7 +294,11 @@ export function buildCssFontStack(
     }
   }
 
-  const effectiveSlug = webFontSlug ?? docFont?.webFontSlug;
+  const effectiveSlug = resolveEffectiveWebSlug(
+    webFontSlug ?? docFont?.webFontSlug,
+    fallbackFamily,
+    weight
+  );
   if (effectiveSlug) {
     parts.push(`'${getWebFontCssFamily(effectiveSlug, weight, italic)}'`);
   }

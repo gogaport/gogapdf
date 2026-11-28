@@ -81,11 +81,12 @@ const TextBlockItem: React.FC<TextBlockItemProps> = React.memo(
           effectiveWebSlug,
           effectiveWeight,
           block.italic,
-          block.text
+          block.text,
+          block.fontFamily
         );
       }
       // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [isEditing, effectiveWebSlug, effectiveWeight, block.italic]);
+    }, [isEditing, effectiveWebSlug, effectiveWeight, block.italic, block.fontFamily]);
 
     const showCover = block.isModified || block.isDeleted || isEditing;
 
@@ -120,16 +121,17 @@ const TextBlockItem: React.FC<TextBlockItemProps> = React.memo(
       block.italic,
       1.24,
       ascentRatio,
-      descentRatio
+      descentRatio,
+      block.origText || block.text
     );
     const textTopPx = (baselineY - block.fontSize * baselineOffsetRatio) * scale;
     const textLeftPx = block.x * scale;
 
     // Measure actual width using the real resolved font metrics so edited boxes fit tightly
-    // and never overlap neighboring text blocks on the same line
+    // and never clip newly typed characters on the right edge
     const maxAvailWidthPx = Math.max(
       block.origWidth * scale,
-      (pageWidth - block.x - 10) * scale
+      (pageWidth - block.x - 4) * scale
     );
     const lines = block.text.split('\n');
     let maxMeasuredPt = 0;
@@ -144,11 +146,13 @@ const TextBlockItem: React.FC<TextBlockItemProps> = React.memo(
         ) + Math.max(0, line.length - 1) * block.letterSpacing;
       if (measured > maxMeasuredPt) maxMeasuredPt = measured;
     }
-    const caretPad = isEditing ? 10 : 4;
+    const caretPad = isEditing
+      ? Math.max(16, Math.ceil(block.fontSize * scale * 1.1))
+      : 6;
     const estimatedWidthPx = Math.min(
       maxAvailWidthPx,
       Math.max(
-        block.origWidth * scale + (isEditing ? 6 : 2),
+        block.origWidth * scale + (isEditing ? 10 : 3),
         maxMeasuredPt * scale + caretPad
       )
     );
@@ -160,22 +164,17 @@ const TextBlockItem: React.FC<TextBlockItemProps> = React.memo(
     );
 
     // Prevent browser synthetic faux-bolding on embedded PDF outlines or exact-weight web fonts
+    // while still permitting oblique italic synthesis if a font lacks a dedicated italic face
     const hasNativeWeight =
       Boolean(docFont?.hasEmbeddedData) ||
-      isWebFontVariantReady(effectiveWebSlug, effectiveWeight, block.italic);
-    const needsSyntheticItalic =
-      Boolean(docFont?.hasEmbeddedData) && block.italic && !docFont?.italic;
+      isWebFontVariantReady(effectiveWebSlug, effectiveWeight, block.italic, block.fontFamily);
 
     const fontStyle: React.CSSProperties = {
       fontFamily: resolvedCssFont,
       fontSize: `${block.fontSize * scale}px`,
       fontWeight: effectiveWeight,
       fontStyle: block.italic ? 'italic' : 'normal',
-      fontSynthesis: hasNativeWeight
-        ? needsSyntheticItalic
-          ? 'style'
-          : 'none'
-        : undefined,
+      fontSynthesis: hasNativeWeight ? 'style' : undefined,
       letterSpacing:
         Math.abs(block.letterSpacing) >= 0.05
           ? `${block.letterSpacing * scale}px`
@@ -332,7 +331,8 @@ const TextBlockItem: React.FC<TextBlockItemProps> = React.memo(
                       effectiveWebSlug,
                       effectiveWeight,
                       block.italic,
-                      nextText
+                      nextText,
+                      block.fontFamily
                     );
                   }
                   updateTextBlock(pageIndex, block.id, { text: nextText });

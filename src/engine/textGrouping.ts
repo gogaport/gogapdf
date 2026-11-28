@@ -16,6 +16,7 @@ import {
   type DocumentFontEntry,
 } from './documentFontRegistry';
 import {
+  estimateVisualWeight,
   isVisuallyBold,
   measureVisualBoldness,
   sampleBoxColors,
@@ -25,6 +26,7 @@ import {
 interface RawRun {
   str: string;
   pdfFontName: string;
+  baseFamilyName: string;
   x: number;
   y: number;
   width: number;
@@ -194,6 +196,7 @@ export async function extractTextBlocksFromPage(
     runs.push({
       str,
       pdfFontName: item.fontName,
+      baseFamilyName: meta.baseFamilyName.toLowerCase(),
       x,
       y,
       width,
@@ -247,9 +250,11 @@ export async function extractTextBlocksFromPage(
     }
   }
   fontStemRatios.sort((a, b) => a - b);
+  const bodyStemCandidates = fontStemRatios.filter((r) => r >= 0.068);
+  const stemPool = bodyStemCandidates.length >= 2 ? bodyStemCandidates : fontStemRatios;
   const pageBaselineStem =
-    fontStemRatios.length >= 2
-      ? fontStemRatios[Math.floor(fontStemRatios.length * 0.25)]
+    stemPool.length >= 2
+      ? stemPool[Math.floor((stemPool.length - 1) * 0.2)]
       : undefined;
 
   // Apply visual & Tr=2 bold resolution to runs
@@ -269,14 +274,20 @@ export async function extractTextBlocksFromPage(
         r.fontWeight = Math.max(r.fontWeight, 700);
       }
     } else if (r.boldCertainty === 'unknown') {
-      // Obfuscated font name (e.g. CIDFont+F2 / TT1): rely on page-wide font visual weight
-      if (fontAgg && isVisuallyBold(fontAgg, pageBaselineStem)) {
-        r.bold = true;
-        r.fontWeight = Math.max(r.fontWeight, 700);
-        visuallyUpgradedWeightByFont.set(r.pdfFontName, 700);
-      } else if (isVisuallyBold(r.visualBold, pageBaselineStem)) {
-        r.bold = true;
-        r.fontWeight = Math.max(r.fontWeight, 700);
+      // Obfuscated font name (e.g. CIDFont+F2 / TT1) or Chrome Type3 variable font:
+      // use page-wide font visual weight (can recover 500 Medium / 600 SemiBold / 700 Bold!)
+      const estW = fontAgg
+        ? estimateVisualWeight(fontAgg, pageBaselineStem)
+        : estimateVisualWeight(r.visualBold, pageBaselineStem);
+      if (estW > r.fontWeight) {
+        r.fontWeight = estW;
+        r.bold = estW >= 600;
+        if (fontAgg) {
+          const prevW = visuallyUpgradedWeightByFont.get(r.pdfFontName) ?? 400;
+          if (estW > prevW) {
+            visuallyUpgradedWeightByFont.set(r.pdfFontName, estW);
+          }
+        }
       }
     } else if (
       // Safety net: even if font name looked regular, catch isolated per-run synthetic bold
@@ -335,22 +346,40 @@ export async function extractTextBlocksFromPage(
       prev.bold === run.bold &&
       prev.fontWeight === run.fontWeight &&
       prev.italic === run.italic;
+    const sameBroadStyle =
+      prev.fontFamily === run.fontFamily &&
+      prev.bold === run.bold &&
+      prev.italic === run.italic &&
+      Math.abs(prev.fontWeight - run.fontWeight) <= 100;
 
     const prevRight = prev.x + prev.width;
     const gap = run.x - prevRight;
 
-    // Never merge across different PDF font objects unless literally touching characters
-    // inside the same word (e.g. Cyrillic/Latin fallback split) with identical style
+    // Never merge across different PDF font objects unless:
+    //  a) literally touching characters inside the same word (gap <= 0.08 * fs, e.g. fallback glyph), OR
+    //  b) both subsets belong to the exact same typeface family + style separated by a normal word space
+    const sameTypefaceFamily =
+      Boolean(prev.baseFamilyName) && prev.baseFamilyName === run.baseFamilyName;
+    const isIntraWordFallback =
+      sameBroadStyle && gap >= -maxFs * 0.2 && gap <= maxFs * 0.08;
     const samePdfFont =
       prev.pdfFontName === run.pdfFontName ||
-      (gap >= -maxFs * 0.2 && gap <= maxFs * 0.08 && sameStyle);
+      isIntraWordFallback ||
+      (sameStyle && sameTypefaceFamily && gap >= -maxFs * 0.2 && gap <= maxFs * 0.45);
 
     // Keep distant table columns / form fields cleanly separate
     const reasonableGap = gap >= -maxFs * 0.3 && gap <= maxFs * 0.88;
     const sameColor =
       gap <= maxFs * 0.2 || hexColorDistance(prev.textColor, run.textColor) < 42;
 
-    if (sameLine && sameSize && sameStyle && samePdfFont && reasonableGap && sameColor) {
+    if (
+      sameLine &&
+      sameSize &&
+      (sameStyle || isIntraWordFallback) &&
+      samePdfFont &&
+      reasonableGap &&
+      sameColor
+    ) {
       const needsSpace =
         gap > maxFs * 0.16 &&
         !prev.str.endsWith(' ') &&

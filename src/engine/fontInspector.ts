@@ -334,29 +334,36 @@ function classifyFamilyFromName(
 }
 
 function detectWeightFromName(combinedNames: string): number | null {
+  // Strip random 4+ digit subsetter IDs (e.g. "Inter-SemiBold-7720-3800") so trailing digits
+  // like "3800" or "1900" never falsely match CSS numeric weights 800/900!
+  const cleaned = combinedNames.replace(/(?:[-_]\d{4,6})+(?=\b|\s|$)/g, '');
   // Split CamelCase boundaries so "InterMedium" / "RobotoLight" / "LatoBlack" match cleanly
-  const normalized = combinedNames
+  const normalized = cleaned
     .replace(/([a-z])([A-Z])/g, '$1 $2')
     .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2');
 
-  if (/extra[\s_-]?light|ultra[\s_-]?light|w?200(?:\b|_)/i.test(normalized)) return 200;
-  if (/\bthin\b|hairline|w?100(?:\b|_)/i.test(normalized)) return 100;
-  if (/\blight\b|[-_,]lt(?:\d|$|[\s_-])|w?300(?:\b|_)/i.test(normalized)) return 300;
-  if (/extra[\s_-]?bold|ultra[\s_-]?bold|w?800(?:\b|_)/i.test(normalized)) return 800;
-  if (/\bblack\b|\bheavy\b|w?900(?:\b|_)/i.test(normalized)) return 900;
-  if (/semi[\s_-]?bold|demi[\s_-]?bold|\bdemi\b|[-_,]sb(?:\d|$|[\s_-])|w?600(?:\b|_)/i.test(normalized)) {
+  if (/extra[\s_-]?light|ultra[\s_-]?light|(?:^|[\s_-])w?200(?:\b|_)/i.test(normalized)) return 200;
+  if (/\bthin\b|hairline|(?:^|[\s_-])w?100(?:\b|_)/i.test(normalized)) return 100;
+  if (/\blight\b|[-_,]lt(?:\d|$|[\s_-])|(?:^|[\s_-])w?300(?:\b|_)/i.test(normalized)) return 300;
+  if (/extra[\s_-]?bold|ultra[\s_-]?bold|(?:^|[\s_-])w?800(?:\b|_)/i.test(normalized)) return 800;
+  if (/\bblack\b|\bheavy\b|(?:^|[\s_-])w?900(?:\b|_)/i.test(normalized)) return 900;
+  if (
+    /semi[\s_-]?bold|demi[\s_-]?bold|\bdemi\b|[-_,]sb(?:\d|$|[\s_-])|(?:^|[\s_-])w?600(?:\b|_)/i.test(
+      normalized
+    )
+  ) {
     return 600;
   }
-  if (/\bmedium\b|[-_,]md(?:\d|$|[\s_-])|w?500(?:\b|_)/i.test(normalized)) return 500;
+  if (/\bmedium\b|[-_,]md(?:\d|$|[\s_-])|(?:^|[\s_-])w?500(?:\b|_)/i.test(normalized)) return 500;
   if (
-    /bold|\bboldmt\b|cmbx|[-_,]b(?:\d|$|[\s_-])|[-_,]bd(?:\d|$|[\s_-])|[-_,]bi(?:\d|$|[\s_-])|w?700(?:\b|_)/i.test(
+    /bold|\bboldmt\b|cmbx|[-_,]b(?:\d|$|[\s_-])|[-_,]bd(?:\d|$|[\s_-])|[-_,]bi(?:\d|$|[\s_-])|(?:^|[\s_-])w?700(?:\b|_)/i.test(
       normalized
     )
   ) {
     return 700;
   }
   if (
-    /\bregular\b|\bnormal\b|\bbook\b|\broman\b|[-_,]r(?:\d|$|[\s_-])|[-_,]rg(?:\d|$|[\s_-])|w?400(?:\b|_)/i.test(
+    /\bregular\b|\bnormal\b|\bbook\b|\broman\b|[-_,]r(?:\d|$|[\s_-])|[-_,]rg(?:\d|$|[\s_-])|(?:^|[\s_-])w?400(?:\b|_)/i.test(
       normalized
     )
   ) {
@@ -485,6 +492,13 @@ export function inspectPdfJsFont(
       ? `${baseFamilyName} ${weightTag}`
       : baseFamilyName
     : '';
+
+  // Chrome/Skia converts variable Google Fonts (e.g. Inter 400/500/600/700) into Type3
+  // subsets that are ALL named `*-Regular`; leave boldCertainty='unknown' so Layer 4
+  // visual stroke-thickness analysis recovers the true rendered weight!
+  if (fontObj?.isType3Font && exactWeight === 400) {
+    weightExplicit = false;
+  }
 
   return {
     family,

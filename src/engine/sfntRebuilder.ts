@@ -3,14 +3,17 @@
  * from PDF.js embedded font objects (`fontObj.data` + `toUnicode` + `toFontChar` + `widths`).
  *
  * Why this is needed:
- * PDF.js builds an internal SFNT `cmap` keyed by Private Use Area codes (`0xE000+`)
- * and omits space (`U+0020`) from `cmap` because PDF rendering positions spaces explicitly.
- * Rebuilding a clean Unicode `cmap` (Format 4 + Format 12) and ensuring a real empty
- * space glyph with the PDF's exact advance width produces an SFNT font that:
- *   1) Passes strict browser OTS validation (`new FontFace(...)`) for 1:1 inline editing
- *   2) Leaves characters outside the PDF subset genuinely unmapped so CSS & pdf-lib
- *      fall back seamlessly per-glyph to an exact full-charset companion font
- *   3) Re-embeds cleanly in `pdf-lib` + `@pdf-lib/fontkit` with searchable Unicode text
+ * 1) PDF.js builds an internal SFNT `cmap` keyed by Private Use Area codes (`0xE000+`),
+ *    omits space (`U+0020`), and duplicates `.notdef` (`gid 0`) at `numGlyphs - 1`
+ *    (`dupFirstEntry`) often inheriting `advanceWidth = 0`.
+ * 2) Subsetted PDFs (iText, Word, Chrome/Skia, wkhtmltopdf, ReportLab, Acrobat) frequently
+ *    retain stale `cmap` / `ToUnicode` entries pointing to stripped 0-byte glyphs, zero-width
+ *    glyphs, `.notdef` stub rectangles, broken composite glyphs, or stale GSUB/GPOS tables.
+ *
+ * This module strictly validates every glyph's binary outline (TrueType `glyf`/`loca` including
+ * composite components, and CFF `CharStrings`), advance width, and uniqueness against `.notdef`
+ * so ONLY genuinely renderable glyphs enter the rebuilt `cmap` and CSS `unicodeRange`.
+ * Every unmapped character then falls back cleanly per-glyph to the exact-weight companion font.
  */
 
 export interface PdfJsFontLike {
@@ -37,12 +40,128 @@ export interface PdfJsFontLike {
 export interface RebuiltSfnt {
   sfntBytes: Uint8Array;
   charset: Set<number>;
+  unicodeRange: string;
   unitsPerEm: number;
   ascentRatio: number;
   descentRatio: number;
   isTrueType: boolean;
   hasSpace: boolean;
   glyphCount: number;
+}
+
+const SUBSET_PREFIX_RE = /^[A-Z]{6}\+/;
+
+// OpenType layout, vertical metric, bitmap, signature & numGlyphs-dependent hinting tables
+// that can corrupt glyph shaping or cause Chrome OTS rejection when cmap/numGlyphs are rebuilt
+const TABLES_TO_STRIP = new Set([
+  'GSUB',
+  'GPOS',
+  'GDEF',
+  'JSTF',
+  'mort',
+  'morx',
+  'kern',
+  'DSIG',
+  'LTSH',
+  'hdmx',
+  'VDMX',
+  'vhea',
+  'vmtx',
+  'VORG',
+  'EBDT',
+  'EBLC',
+  'EBSC',
+  'CBDT',
+  'CBLC',
+]);
+
+function isCombiningMark(cp: number): boolean {
+  return (
+    (cp >= 0x0300 && cp <= 0x036f) ||
+    (cp >= 0x1ab0 && cp <= 0x1aff) ||
+    (cp >= 0x1dc0 && cp <= 0x1dff) ||
+    (cp >= 0x20d0 && cp <= 0x20ff) ||
+    (cp >= 0xfe20 && cp <= 0xfe2f)
+  );
+}
+
+function isWhitespaceCodePoint(cp: number): boolean {
+  return (
+    cp === 0x20 ||
+    cp === 0xa0 ||
+    cp === 0x1680 ||
+    (cp >= 0x2000 && cp <= 0x200b) ||
+    cp === 0x202f ||
+    cp === 0x205f ||
+    cp === 0x3000 ||
+    cp === 0xfeff
+  );
+}
+
+function isPrintableAscii(cp: number): boolean {
+  return cp >= 0x21 && cp <= 0x7e;
+}
+
+function isBasicCyrillicLetter(cp: number): boolean {
+  return (cp >= 0x0410 && cp <= 0x044f) || cp === 0x0401 || cp === 0x0451;
+}
+
+function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.byteLength !== b.byteLength) return false;
+  for (let i = 0; i < a.byteLength; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+function hashBytes(bytes: Uint8Array): string {
+  // Fast FNV-1a 64-bit-ish signature (two 32-bit hashes + length) for stub deduplication
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  for (let i = 0; i < bytes.byteLength; i++) {
+    const b = bytes[i];
+    h1 ^= b;
+    h1 = Math.imul(h1, 0x01000193) >>> 0;
+    h2 ^= b + (i & 0xff);
+    h2 = Math.imul(h2, 0x85ebca6b) >>> 0;
+  }
+  return `${bytes.byteLength}:${h1.toString(16)}:${h2.toString(16)}`;
+}
+
+function formatHexCp(cp: number): string {
+  return cp.toString(16).toUpperCase().padStart(4, '0');
+}
+
+export function buildUnicodeRangeString(charset: Set<number>): string {
+  const sorted = Array.from(charset)
+    .filter((cp) => cp >= 0x20 && cp <= 0x10ffff)
+    .sort((a, b) => a - b);
+  if (sorted.length === 0) return '';
+
+  const parts: string[] = [];
+  let start = sorted[0];
+  let end = sorted[0];
+
+  for (let i = 1; i < sorted.length; i++) {
+    const cp = sorted[i];
+    if (cp === end + 1) {
+      end = cp;
+    } else {
+      parts.push(
+        start === end
+          ? `U+${formatHexCp(start)}`
+          : `U+${formatHexCp(start)}-${formatHexCp(end)}`
+      );
+      start = cp;
+      end = cp;
+    }
+  }
+  parts.push(
+    start === end
+      ? `U+${formatHexCp(start)}`
+      : `U+${formatHexCp(start)}-${formatHexCp(end)}`
+  );
+  return parts.join(', ');
 }
 
 function calcTableChecksum(bytes: Uint8Array): number {
@@ -314,6 +433,233 @@ function readLocaOffsets(
   return offsets;
 }
 
+/**
+ * Parse a CFF 1.0 INDEX structure to extract item byte slices and end offset.
+ */
+function parseCffIndex(
+  bytes: Uint8Array,
+  pos: number
+): { items: Uint8Array[]; endPos: number } | null {
+  if (pos + 2 > bytes.byteLength) return null;
+  const count = (bytes[pos] << 8) | bytes[pos + 1];
+  if (count === 0) return { items: [], endPos: pos + 2 };
+  if (pos + 3 > bytes.byteLength) return null;
+  const offSize = bytes[pos + 2];
+  if (offSize < 1 || offSize > 4) return null;
+
+  const offsetsStart = pos + 3;
+  const dataBase = offsetsStart + (count + 1) * offSize - 1;
+  if (dataBase + 1 > bytes.byteLength) return null;
+
+  const readOff = (idx: number): number => {
+    let val = 0;
+    const o = offsetsStart + idx * offSize;
+    for (let k = 0; k < offSize; k++) {
+      val = (val << 8) | bytes[o + k];
+    }
+    return val;
+  };
+
+  const items: Uint8Array[] = [];
+  let prev = readOff(0);
+  for (let i = 0; i < count; i++) {
+    const next = readOff(i + 1);
+    const s = dataBase + prev;
+    const e = dataBase + next;
+    if (s < 0 || e < s || e > bytes.byteLength) return null;
+    items.push(bytes.subarray(s, e));
+    prev = next;
+  }
+  return { items, endPos: dataBase + prev };
+}
+
+/**
+ * Extract the CFF 1.0 CharStrings array from a `CFF ` table so we can validate
+ * that CFF glyphs actually contain drawing operations and are not empty or `.notdef` clones.
+ */
+function extractCffCharStrings(cff: Uint8Array): Uint8Array[] | null {
+  if (cff.byteLength < 8 || cff[0] !== 1) return null;
+  const hdrSize = cff[2];
+  const nameIdx = parseCffIndex(cff, hdrSize);
+  if (!nameIdx) return null;
+  const topDictIdx = parseCffIndex(cff, nameIdx.endPos);
+  if (!topDictIdx || topDictIdx.items.length === 0) return null;
+
+  // Scan Top DICT for operator 17 (CharStrings offset)
+  const dict = topDictIdx.items[0];
+  let charStringsOffset = -1;
+  const stack: number[] = [];
+  let p = 0;
+  while (p < dict.byteLength) {
+    const b0 = dict[p++];
+    if (b0 === 28) {
+      if (p + 2 > dict.byteLength) break;
+      const val = (dict[p] << 8) | dict[p + 1];
+      stack.push(val >= 0x8000 ? val - 0x10000 : val);
+      p += 2;
+    } else if (b0 === 29) {
+      if (p + 4 > dict.byteLength) break;
+      const val =
+        ((dict[p] << 24) | (dict[p + 1] << 16) | (dict[p + 2] << 8) | dict[p + 3]) | 0;
+      stack.push(val);
+      p += 4;
+    } else if (b0 === 30) {
+      // Real number nibble stream ended by 0x0F
+      while (p < dict.byteLength) {
+        const nb = dict[p++];
+        if ((nb >> 4) === 0x0f || (nb & 0x0f) === 0x0f) break;
+      }
+      stack.push(0);
+    } else if (b0 >= 32 && b0 <= 246) {
+      stack.push(b0 - 139);
+    } else if (b0 >= 247 && b0 <= 250) {
+      if (p >= dict.byteLength) break;
+      stack.push((b0 - 247) * 256 + dict[p++] + 108);
+    } else if (b0 >= 251 && b0 <= 254) {
+      if (p >= dict.byteLength) break;
+      stack.push(-(b0 - 251) * 256 - dict[p++] - 108);
+    } else if (b0 === 12) {
+      p++; // 2-byte operator
+      stack.length = 0;
+    } else {
+      if (b0 === 17 && stack.length > 0) {
+        charStringsOffset = stack[stack.length - 1];
+        break;
+      }
+      stack.length = 0;
+    }
+  }
+
+  if (charStringsOffset <= 0 || charStringsOffset >= cff.byteLength) return null;
+  const csIdx = parseCffIndex(cff, charStringsOffset);
+  return csIdx ? csIdx.items : null;
+}
+
+/**
+ * Check whether a Type 2 CFF CharString contains actual drawing/subroutine commands
+ * (as opposed to an empty `endchar` or width + `endchar` whitespace/stripped glyph).
+ * Accurately tracks stem hint count so `hintmask`/`cntrmask` bitmask bytes never false-trigger `endchar`.
+ */
+function cffCharStringHasDrawingOps(cs: Uint8Array): boolean {
+  if (cs.byteLength <= 1) return false;
+  let p = 0;
+  let argCount = 0;
+  let hintCount = 0;
+  while (p < cs.byteLength) {
+    const b0 = cs[p++];
+    if (b0 >= 32 && b0 <= 246) {
+      argCount++;
+    } else if (b0 >= 247 && b0 <= 254) {
+      p += 1;
+      argCount++;
+    } else if (b0 === 28) {
+      p += 2;
+      argCount++;
+    } else if (b0 === 255) {
+      p += 4;
+      argCount++;
+    } else if (b0 === 12) {
+      p += 1;
+      argCount = 0;
+    } else if (b0 === 1 || b0 === 3 || b0 === 18 || b0 === 23) {
+      // hstem / vstem / hstemhm / vstemhm
+      hintCount += Math.floor(argCount / 2);
+      argCount = 0;
+    } else if (b0 === 19 || b0 === 20) {
+      // hintmask / cntrmask followed by ceil(hintCount / 8) mask bytes
+      hintCount += Math.floor(argCount / 2);
+      argCount = 0;
+      p += Math.ceil(hintCount / 8);
+    } else if (
+      // Path movement / line / curve / subroutine operators
+      b0 === 4 ||
+      b0 === 5 ||
+      b0 === 6 ||
+      b0 === 7 ||
+      b0 === 8 ||
+      b0 === 10 ||
+      b0 === 21 ||
+      b0 === 22 ||
+      b0 === 24 ||
+      b0 === 25 ||
+      b0 === 26 ||
+      b0 === 27 ||
+      b0 === 29 ||
+      b0 === 30 ||
+      b0 === 31
+    ) {
+      return true;
+    } else if (b0 === 14) {
+      // endchar reached before any drawing command
+      return false;
+    } else {
+      argCount = 0;
+    }
+  }
+  return false;
+}
+
+/**
+ * Verify that a TrueType glyph in `glyf`/`loca` actually draws visible contours
+ * (non-empty bytes, valid non-degenerate bbox + points on simple glyphs,
+ * and if composite, all referenced component glyphs non-empty and renderable).
+ */
+function isTrueTypeGlyphRenderable(
+  glyf: Uint8Array,
+  locaOffsets: number[],
+  gid: number,
+  numGlyphs: number,
+  depth = 0
+): boolean {
+  if (depth > 4 || gid <= 0 || gid >= numGlyphs) return false;
+  const start = locaOffsets[gid];
+  const end = locaOffsets[gid + 1];
+  const byteLen = end - start;
+  if (byteLen < 10 || end > glyf.byteLength) return false;
+
+  const view = new DataView(glyf.buffer, glyf.byteOffset + start, byteLen);
+  const numberOfContours = view.getInt16(0, false);
+
+  if (numberOfContours === 0) return false;
+
+  if (numberOfContours > 0) {
+    const xMin = view.getInt16(2, false);
+    const yMin = view.getInt16(4, false);
+    const xMax = view.getInt16(6, false);
+    const yMax = view.getInt16(8, false);
+    // Reject degenerate 0-area bounding boxes (including PDF.js's 16-byte dummy simpleGlyph!)
+    if (xMax <= xMin || yMax <= yMin) return false;
+    // Verify contour endpoint array + instructionLength fit and encode at least 3 points
+    const minHeader = 10 + numberOfContours * 2 + 2;
+    if (minHeader > byteLen) return false;
+    const lastEndPt = view.getUint16(10 + (numberOfContours - 1) * 2, false);
+    return lastEndPt >= 2;
+  }
+
+  // Composite glyph (numberOfContours < 0): verify every referenced component glyph exists and draws!
+  let pos = 10;
+  let compCount = 0;
+  while (pos + 4 <= byteLen) {
+    const flags = view.getUint16(pos, false);
+    const compGid = view.getUint16(pos + 2, false);
+    if (
+      compGid <= 0 ||
+      compGid >= numGlyphs ||
+      !isTrueTypeGlyphRenderable(glyf, locaOffsets, compGid, numGlyphs, depth + 1)
+    ) {
+      return false;
+    }
+    compCount++;
+    pos += 4;
+    pos += (flags & 0x0001) !== 0 ? 4 : 2; // ARG_1_AND_2_ARE_WORDS
+    if ((flags & 0x0008) !== 0) pos += 2; // WE_HAVE_A_SCALE
+    else if ((flags & 0x0040) !== 0) pos += 4; // WE_HAVE_AN_X_AND_Y_SCALE
+    else if ((flags & 0x0080) !== 0) pos += 8; // WE_HAVE_A_TWO_BY_TWO
+    if ((flags & 0x0020) === 0) break; // MORE_COMPONENTS
+  }
+  return compCount > 0;
+}
+
 function buildFormat4Subtable(bmpPairs: Array<[number, number]>): Uint8Array {
   // Build contiguous runs where both codePoint and glyphId increment by 1
   const segments: Array<{ start: number; end: number; delta: number }> = [];
@@ -424,11 +770,6 @@ function buildUnicodeCmapTable(unicodeToGid: Map<number, number>): Uint8Array {
   const fmt4 = buildFormat4Subtable(bmpPairs);
   const fmt12 = hasAstral ? buildFormat12Subtable(allPairs) : null;
 
-  // Encoding records sorted by (platformID, encodingID):
-  // (0, 3) Unicode BMP -> fmt4
-  // (0, 4) Unicode Full -> fmt12 (when astral chars exist)
-  // (3, 1) Windows BMP -> fmt4
-  // (3, 10) Windows Full -> fmt12 (when astral chars exist)
   const records: Array<{ platformId: number; encodingId: number; isFmt12: boolean }> = [
     { platformId: 0, encodingId: 3, isFmt12: false },
   ];
@@ -525,6 +866,10 @@ function assembleSfnt(
 /**
  * Rebuild a PDF.js embedded font binary into a clean Unicode SFNT font ready for
  * both browser `FontFace` rendering and `pdf-lib` + `fontkit` PDF embedding.
+ *
+ * Strictly validates every mapped glyph's outline, bounding box, advance width,
+ * composite components, and uniqueness against `.notdef` so missing/stripped characters
+ * NEVER produce invisible letters or zero-width overlapping `.notdef` squares.
  */
 export function rebuildEmbeddedSfnt(fontObj: PdfJsFontLike): RebuiltSfnt | null {
   const data = fontObj.data;
@@ -560,7 +905,9 @@ export function rebuildEmbeddedSfnt(fontObj: PdfJsFontLike): RebuiltSfnt | null 
       const offset = view.getUint32(off + 8, false);
       const length = view.getUint32(off + 12, false);
       if (offset + length <= data.byteLength && length > 0) {
-        tables.set(tag, data.slice(offset, offset + length));
+        if (!TABLES_TO_STRIP.has(tag)) {
+          tables.set(tag, data.slice(offset, offset + length));
+        }
       }
     }
 
@@ -569,7 +916,15 @@ export function rebuildEmbeddedSfnt(fontObj: PdfJsFontLike): RebuiltSfnt | null 
     const maxp = tables.get('maxp');
     const hmtx = tables.get('hmtx');
     const cmap = tables.get('cmap');
-    if (!head || !hhea || !maxp || !hmtx || head.byteLength < 54 || hhea.byteLength < 36 || maxp.byteLength < 6) {
+    if (
+      !head ||
+      !hhea ||
+      !maxp ||
+      !hmtx ||
+      head.byteLength < 54 ||
+      hhea.byteLength < 36 ||
+      maxp.byteLength < 6
+    ) {
       return null;
     }
 
@@ -609,11 +964,83 @@ export function rebuildEmbeddedSfnt(fontObj: PdfJsFontLike): RebuiltSfnt | null 
       ? readLocaOffsets(loca!, numGlyphs, indexToLocFormat)
       : null;
 
+    const cffTable = isCff ? tables.get('CFF ') : undefined;
+    const cffCharStrings = cffTable ? extractCffCharStrings(cffTable) : null;
+
+    // Extract gid 0 (.notdef) outline bytes so we can reject PDF.js's `dupFirstEntry`
+    // (`gid = numGlyphs - 1`) and any subsetter-cloned `.notdef` stub rectangles!
+    let notdefBytes: Uint8Array | null = null;
+    if (locaOffsets && glyf && locaOffsets[1] > locaOffsets[0] && locaOffsets[1] <= glyf.byteLength) {
+      notdefBytes = glyf.subarray(locaOffsets[0], locaOffsets[1]);
+    } else if (cffCharStrings && cffCharStrings.length > 0 && cffCharStrings[0].byteLength > 1) {
+      notdefBytes = cffCharStrings[0];
+    }
+
+    const getGlyphOutlineBytes = (gid: number): Uint8Array | null => {
+      if (gid < 0 || gid >= numGlyphs) return null;
+      if (locaOffsets && glyf) {
+        const s = locaOffsets[gid];
+        const e = locaOffsets[gid + 1];
+        if (e <= s || e > glyf.byteLength) return null;
+        return glyf.subarray(s, e);
+      }
+      if (cffCharStrings && gid < cffCharStrings.length) {
+        return cffCharStrings[gid];
+      }
+      return null;
+    };
+
     const isEmptyGlyph = (gid: number): boolean => {
       if (gid <= 0 || gid >= numGlyphs) return false;
       if (locaOffsets) {
         return locaOffsets[gid] === locaOffsets[gid + 1];
       }
+      if (cffCharStrings && gid < cffCharStrings.length) {
+        return !cffCharStringHasDrawingOps(cffCharStrings[gid]);
+      }
+      return false;
+    };
+
+    const minPrintableAdvW = Math.max(1, Math.round(unitsPerEm * 0.04));
+
+    /**
+     * Strict binary validation for any non-whitespace glyph candidate:
+     * rejects empty outlines, degenerate bboxes, missing composite components,
+     * zero/tiny advance widths, and `.notdef` clones (including PDF.js dupFirstEntry).
+     */
+    const isValidPrintableGlyph = (cp: number, gid: number, pdfCharCode?: number): boolean => {
+      if (gid <= 0 || gid >= numGlyphs) return false;
+
+      // Reject combining-less zero/garbage advance widths (prevents overlapping/invisible chars!)
+      if (!isCombiningMark(cp)) {
+        const advW = advanceWidths[gid] ?? 0;
+        if (advW < minPrintableAdvW) return false;
+        // Also reject if PDF font dictionary explicitly assigned 0 width to this charCode
+        if (pdfCharCode !== undefined) {
+          const pdfW = getNumericMapValue(fontObj.widths, pdfCharCode);
+          if (pdfW !== undefined && pdfW <= 0) return false;
+        }
+      }
+
+      if (locaOffsets && glyf) {
+        if (!isTrueTypeGlyphRenderable(glyf, locaOffsets, gid, numGlyphs)) {
+          return false;
+        }
+        if (notdefBytes) {
+          const gBytes = getGlyphOutlineBytes(gid);
+          if (gBytes && bytesEqual(gBytes, notdefBytes)) return false;
+        }
+        return true;
+      }
+
+      if (cffCharStrings) {
+        if (gid >= cffCharStrings.length) return false;
+        const cs = cffCharStrings[gid];
+        if (!cffCharStringHasDrawingOps(cs)) return false;
+        if (notdefBytes && bytesEqual(cs, notdefBytes)) return false;
+        return true;
+      }
+
       return false;
     };
 
@@ -632,19 +1059,24 @@ export function rebuildEmbeddedSfnt(fontObj: PdfJsFontLike): RebuiltSfnt | null 
 
       if (cp === 32 || cp === 160) {
         if (spacePdfCharCode === null) spacePdfCharCode = cc;
-        // Check if existingCmap already mapped this space via toFontChar
         const fc = getNumericMapValue(fontObj.toFontChar, cc);
         const fcGid = fc !== undefined ? existingCmap.get(fc) : undefined;
         if (fc !== undefined && fc !== cp) remappedFontChars.add(fc);
-        if (fcGid && fcGid > 0 && fcGid < numGlyphs && (!locaOffsets || isEmptyGlyph(fcGid))) {
+        if (
+          fcGid &&
+          fcGid > 0 &&
+          fcGid < numGlyphs &&
+          isEmptyGlyph(fcGid) &&
+          (advanceWidths[fcGid] ?? 0) >= minPrintableAdvW
+        ) {
           unicodeToGid.set(cp, fcGid);
           mappedGidsFromToUnicode.add(fcGid);
         }
         continue;
       }
 
-      // Skip private-use targets from toUnicode
-      if (cp >= 0xe000 && cp <= 0xf8ff) continue;
+      // Skip private-use targets and other invisible whitespace controls
+      if ((cp >= 0xe000 && cp <= 0xf8ff) || isWhitespaceCodePoint(cp)) continue;
 
       const fc = getNumericMapValue(fontObj.toFontChar, cc);
       if (fc !== undefined && fc !== cp) remappedFontChars.add(fc);
@@ -652,28 +1084,91 @@ export function rebuildEmbeddedSfnt(fontObj: PdfJsFontLike): RebuiltSfnt | null 
       if (!gid) {
         gid = existingCmap.get(cp);
       }
-      if (gid && gid > 0 && gid < numGlyphs && !unicodeToGid.has(cp)) {
+      if (gid && !unicodeToGid.has(cp) && isValidPrintableGlyph(cp, gid, cc)) {
         unicodeToGid.set(cp, gid);
         mappedGidsFromToUnicode.add(gid);
       }
     }
 
-    // Step 2: Preserve any valid non-PUA Unicode entries already present in existingCmap
-    // without letting raw/custom fontChar slots override glyphs already mapped by ToUnicode
+    // Step 2: Only harvest extra entries from existingCmap when the font does NOT have an
+    // authoritative ToUnicode CMap (e.g. simple WinAnsi/MacRoman fonts without ToUnicode)
+    // OR is clearly a non-subsetted font. Every single candidate is still strictly validated!
+    const isSubsetted =
+      Boolean(fontObj.composite) || SUBSET_PREFIX_RE.test(fontObj.name || '');
     const hasAuthoritativeToUnicode = mappedGidsFromToUnicode.size > 0;
-    for (const [cp, gid] of existingCmap) {
-      if (cp < 32 || (cp >= 0xe000 && cp <= 0xf8ff) || cp === 0xffff) continue;
-      if (hasAuthoritativeToUnicode && (remappedFontChars.has(cp) || mappedGidsFromToUnicode.has(gid))) {
-        continue;
-      }
-      if (cp === 32 || cp === 160) {
-        if (!unicodeToGid.has(cp) && (!locaOffsets || isEmptyGlyph(gid))) {
+
+    if (!hasAuthoritativeToUnicode || !isSubsetted) {
+      for (const [cp, gid] of existingCmap) {
+        if (cp < 32 || (cp >= 0xe000 && cp <= 0xf8ff) || cp === 0xffff) continue;
+        if (
+          hasAuthoritativeToUnicode &&
+          (remappedFontChars.has(cp) || mappedGidsFromToUnicode.has(gid))
+        ) {
+          continue;
+        }
+        if (cp === 32 || cp === 160) {
+          if (
+            !unicodeToGid.has(cp) &&
+            isEmptyGlyph(gid) &&
+            (advanceWidths[gid] ?? 0) >= minPrintableAdvW
+          ) {
+            unicodeToGid.set(cp, gid);
+          }
+          continue;
+        }
+        if (isWhitespaceCodePoint(cp)) continue;
+        if (!unicodeToGid.has(cp) && isValidPrintableGlyph(cp, gid)) {
           unicodeToGid.set(cp, gid);
         }
-        continue;
       }
-      if (gid > 0 && gid < numGlyphs && !unicodeToGid.has(cp)) {
-        unicodeToGid.set(cp, gid);
+    }
+
+    // Step 2.5: Reject shared/duplicate stub glyphs within the same script (ASCII or Cyrillic)!
+    // No two distinct ASCII chars (0x21..0x7E) or distinct Cyrillic letters (А-Я/а-я/Ё/ё)
+    // can validly share the same GID or identical outline bytes (catches subsetters that
+    // replace missing glyphs with a custom rectangle stub different from gid 0).
+    // Checked per-script so legitimate Latin/Cyrillic homoglyphs (e.g. 'A'/'А') are never flagged.
+    const poisonedGids = new Set<number>();
+    const poisonedOutlines = new Set<string>();
+    const collectDuplicateStubs = (predicate: (cp: number) => boolean) => {
+      const gidOwners = new Map<number, number[]>();
+      const outlineOwners = new Map<string, number[]>();
+      for (const [cp, gid] of unicodeToGid) {
+        if (!predicate(cp)) continue;
+        const gList = gidOwners.get(gid) ?? [];
+        gList.push(cp);
+        gidOwners.set(gid, gList);
+
+        const outline = getGlyphOutlineBytes(gid);
+        if (outline && outline.byteLength > 0) {
+          const sig = hashBytes(outline);
+          const oList = outlineOwners.get(sig) ?? [];
+          oList.push(cp);
+          outlineOwners.set(sig, oList);
+        }
+      }
+      for (const [gid, cps] of gidOwners) {
+        if (cps.length >= 2) poisonedGids.add(gid);
+      }
+      for (const [sig, cps] of outlineOwners) {
+        if (cps.length >= 2) poisonedOutlines.add(sig);
+      }
+    };
+
+    collectDuplicateStubs(isPrintableAscii);
+    collectDuplicateStubs(isBasicCyrillicLetter);
+
+    if (poisonedGids.size > 0 || poisonedOutlines.size > 0) {
+      for (const [cp, gid] of Array.from(unicodeToGid.entries())) {
+        if (cp === 32 || cp === 160) continue;
+        if (poisonedGids.has(gid)) {
+          unicodeToGid.delete(cp);
+          continue;
+        }
+        const outline = getGlyphOutlineBytes(gid);
+        if (outline && poisonedOutlines.has(hashBytes(outline))) {
+          unicodeToGid.delete(cp);
+        }
       }
     }
 
@@ -682,10 +1177,18 @@ export function rebuildEmbeddedSfnt(fontObj: PdfJsFontLike): RebuiltSfnt | null 
     // Step 3: Guarantee U+0020 (Space) and U+00A0 (NBSP) map to an empty glyph with exact PDF width
     let spaceGid = unicodeToGid.get(32) ?? 0;
 
+    const namedSpaceW =
+      fontObj.widths && !Array.isArray(fontObj.widths)
+        ? fontObj.widths['space']
+        : undefined;
     const rawPdfSpaceW =
       (spacePdfCharCode !== null
         ? getNumericMapValue(fontObj.widths, spacePdfCharCode)
-        : undefined) ?? getNumericMapValue(fontObj.widths, 32);
+        : undefined) ??
+      getNumericMapValue(fontObj.widths, 32) ??
+      (typeof namedSpaceW === 'number' && Number.isFinite(namedSpaceW)
+        ? namedSpaceW
+        : undefined);
 
     const targetSpaceAdvW = Math.max(
       Math.round(unitsPerEm * 0.16),
@@ -737,12 +1240,10 @@ export function rebuildEmbeddedSfnt(fontObj: PdfJsFontLike): RebuiltSfnt | null 
         const newGid = numGlyphs;
         numGlyphs += 1;
 
-        // Update maxp.numGlyphs
         const newMaxp = new Uint8Array(maxp);
         new DataView(newMaxp.buffer).setUint16(4, numGlyphs, false);
         tables.set('maxp', newMaxp);
 
-        // Expand hmtx to full numGlyphs entries + append space (targetSpaceAdvW, 0)
         const newHmtx = new Uint8Array(numGlyphs * 4);
         const newHmtxView = new DataView(newHmtx.buffer);
         for (let gid = 0; gid < newGid; gid++) {
@@ -753,7 +1254,6 @@ export function rebuildEmbeddedSfnt(fontObj: PdfJsFontLike): RebuiltSfnt | null 
         newHmtxView.setInt16(newGid * 4 + 2, 0, false);
         tables.set('hmtx', newHmtx);
 
-        // Update hhea.numberOfHMetrics & advanceWidthMax
         const newHhea = new Uint8Array(hhea);
         const newHheaView = new DataView(newHhea.buffer);
         const curMaxAdv = newHheaView.getUint16(10, false);
@@ -763,7 +1263,6 @@ export function rebuildEmbeddedSfnt(fontObj: PdfJsFontLike): RebuiltSfnt | null 
         newHheaView.setUint16(34, numGlyphs, false);
         tables.set('hhea', newHhea);
 
-        // Update loca with 1 extra offset identical to last offset (zero-length empty glyph)
         const lastGlyfOffset = locaOffsets[newGid];
         const useLongLoca = indexToLocFormat !== 0 || lastGlyfOffset > 0x1fffe;
         if (useLongLoca) {
@@ -790,7 +1289,6 @@ export function rebuildEmbeddedSfnt(fontObj: PdfJsFontLike): RebuiltSfnt | null 
           tables.set('loca', newLoca);
         }
 
-        // Keep `post` valid for strict OTS validators when numGlyphs changed
         const post = tables.get('post');
         if (post && post.byteLength >= 32) {
           const postVer = new DataView(post.buffer, post.byteOffset, post.byteLength).getUint32(
@@ -798,7 +1296,6 @@ export function rebuildEmbeddedSfnt(fontObj: PdfJsFontLike): RebuiltSfnt | null 
             false
           );
           if (postVer === 0x00020000) {
-            // Downgrade Format 2.0 to Format 3.0 (preserves italicAngle & isFixedPitch, needs no glyph name table)
             const post3 = new Uint8Array(32);
             post3.set(post.subarray(0, 32), 0);
             new DataView(post3.buffer).setUint32(0, 0x00030000, false);
@@ -808,6 +1305,21 @@ export function rebuildEmbeddedSfnt(fontObj: PdfJsFontLike): RebuiltSfnt | null 
 
         spaceGid = newGid;
       }
+    } else if (spaceGid === 0 && cffCharStrings) {
+      // CFF font: find an existing empty glyph with reasonable space advance width
+      let bestGid = 0;
+      let bestDiff = Infinity;
+      for (let gid = 1; gid < Math.min(numGlyphs, cffCharStrings.length); gid++) {
+        if (!isEmptyGlyph(gid)) continue;
+        const adv = advanceWidths[gid] ?? 0;
+        if (adv <= 0) continue;
+        const diff = Math.abs(adv - targetSpaceAdvW);
+        if (diff <= Math.max(30, targetSpaceAdvW * 0.15) && diff < bestDiff) {
+          bestDiff = diff;
+          bestGid = gid;
+        }
+      }
+      spaceGid = bestGid;
     }
 
     if (spaceGid > 0 && spaceGid < numGlyphs) {
@@ -815,21 +1327,23 @@ export function rebuildEmbeddedSfnt(fontObj: PdfJsFontLike): RebuiltSfnt | null 
       unicodeToGid.set(160, spaceGid);
     }
 
-    // Step 4: Replace `cmap` with our clean Unicode Format 4 (+ Format 12) table
+    // Step 4: Replace `cmap` with our strictly validated Unicode Format 4 (+ Format 12) table
     tables.set('cmap', buildUnicodeCmapTable(unicodeToGid));
 
     // Step 5: Reassemble SFNT container with valid sorted directory & checksums
     const sfntBytes = assembleSfnt(sfntVersion, tables);
+    const charset = new Set(unicodeToGid.keys());
 
     return {
       sfntBytes,
-      charset: new Set(unicodeToGid.keys()),
+      charset,
+      unicodeRange: buildUnicodeRangeString(charset),
       unitsPerEm,
       ascentRatio,
       descentRatio,
       isTrueType,
       hasSpace: spaceGid > 0,
-      glyphCount: unicodeToGid.size,
+      glyphCount: charset.size,
     };
   } catch {
     return null;
