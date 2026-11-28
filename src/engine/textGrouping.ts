@@ -11,6 +11,11 @@ import {
   type InspectedFontStyle,
 } from './fontInspector';
 import {
+  refineDocumentFontStyle,
+  registerDocumentFont,
+  type DocumentFontEntry,
+} from './documentFontRegistry';
+import {
   isVisuallyBold,
   measureVisualBoldness,
   sampleBoxColors,
@@ -28,6 +33,7 @@ interface RawRun {
   fontSize: number;
   fontFamily: FontFamily;
   familyConfidence: 'exact' | 'category' | 'unknown';
+  fontWeight: number;
   bold: boolean;
   boldCertainty: 'explicit' | 'unknown';
   italic: boolean;
@@ -74,9 +80,10 @@ function weightedAvg(items: Array<{ value: number; weight: number }>): number {
 }
 
 /**
- * Extract digital text items from a PDF page with 4-layer style/bold detection:
- *  1) Embedded OpenType binary (head.macStyle, OS/2, post, hmtx, name)
- *  2) PDF.js FontFaceObject metadata & font name heuristics
+ * Extract digital text items from a PDF page with native embedded font reconstruction
+ * plus 4-layer style/weight detection:
+ *  1) Rebuilt embedded OpenType/TrueType binary (exact glyphs, exact weights 100-900, clean Unicode cmap)
+ *  2) PDF.js FontFaceObject metadata & Fontsource companion resolution
  *  3) Operator-list stroke bold (Tr=2) + double-strike fake bold deduplication + shear italic
  *  4) Rendered canvas visual stem-thickness & active-ink density analysis
  *
@@ -98,6 +105,7 @@ export async function extractTextBlocksFromPage(
 
   // Cache font inspection per unique pdfFontName on this page
   const fontMetaMap = new Map<string, InspectedFontStyle>();
+  const sampleTextByFont = new Map<string, string>();
   const getFontMeta = (pdfFontName: string): InspectedFontStyle => {
     let cached = fontMetaMap.get(pdfFontName);
     if (!cached) {
@@ -117,6 +125,11 @@ export async function extractTextBlocksFromPage(
     if (!str || str.trim().length === 0) continue;
 
     totalNonSpaceChars += str.trim().length;
+
+    const prevSample = sampleTextByFont.get(item.fontName) ?? '';
+    if (prevSample.length < 160) {
+      sampleTextByFont.set(item.fontName, prevSample + str);
+    }
 
     // Transform item matrix into unscaled viewport coordinates (top-left origin)
     const tx = pdfjsLib.Util.transform(viewport.transform, item.transform);
@@ -158,6 +171,7 @@ export async function extractTextBlocksFromPage(
     );
     if (duplicate) {
       duplicate.bold = true;
+      duplicate.fontWeight = Math.max(duplicate.fontWeight, 700);
       duplicate.boldCertainty = 'explicit';
       duplicate.width = Math.max(duplicate.width, x + width - duplicate.x);
       continue;
@@ -188,6 +202,7 @@ export async function extractTextBlocksFromPage(
       fontSize,
       fontFamily: meta.family,
       familyConfidence: meta.familyConfidence,
+      fontWeight: meta.exactWeight,
       bold: meta.bold,
       boldCertainty: meta.boldCertainty,
       italic: meta.italic || isShearedItalic,
@@ -217,7 +232,7 @@ export async function extractTextBlocksFromPage(
     agg.totalSamples += r.visualBold.samples;
   }
 
-  // Estimate page baseline regular stem thickness (lowest 30th percentile of fonts on page)
+  // Estimate page baseline regular stem thickness (lowest 25th percentile of fonts on page)
   const fontStemRatios: number[] = [];
   const fontAggMetrics = new Map<string, VisualBoldMetrics>();
   for (const [fName, agg] of perFontVisual.entries()) {
@@ -238,6 +253,7 @@ export async function extractTextBlocksFromPage(
       : undefined;
 
   // Apply visual & Tr=2 bold resolution to runs
+  const visuallyUpgradedWeightByFont = new Map<string, number>();
   for (const r of runs) {
     if (r.bold) continue;
 
@@ -245,30 +261,53 @@ export async function extractTextBlocksFromPage(
     const usesStrokeBold = strokeBoldFonts.has(r.pdfFontName);
 
     if (usesStrokeBold) {
-      // Font had Tr=2 on this page — check per-run visual boldness to mark the stroked runs
       if (
         isVisuallyBold(r.visualBold, pageBaselineStem) ||
         (r.visualBold.samples < 6 && fontAgg && isVisuallyBold(fontAgg, pageBaselineStem))
       ) {
         r.bold = true;
+        r.fontWeight = Math.max(r.fontWeight, 700);
       }
     } else if (r.boldCertainty === 'unknown') {
       // Obfuscated font name (e.g. CIDFont+F2 / TT1): rely on page-wide font visual weight
       if (fontAgg && isVisuallyBold(fontAgg, pageBaselineStem)) {
         r.bold = true;
+        r.fontWeight = Math.max(r.fontWeight, 700);
+        visuallyUpgradedWeightByFont.set(r.pdfFontName, 700);
       } else if (isVisuallyBold(r.visualBold, pageBaselineStem)) {
         r.bold = true;
+        r.fontWeight = Math.max(r.fontWeight, 700);
       }
     } else if (
       // Safety net: even if font name looked regular, catch isolated per-run synthetic bold
+      r.fontWeight <= 400 &&
       pageBaselineStem &&
       r.visualBold.samples >= 12 &&
       r.visualBold.stemRatio >= pageBaselineStem * 1.48 &&
       r.visualBold.inkDensity >= 0.42
     ) {
       r.bold = true;
+      r.fontWeight = 700;
     }
   }
+
+  // Register every unique PDF font on this page (rebuilds embedded SFNT -> FontFace + triggers web companion)
+  const docFontByPdfName = new Map<string, DocumentFontEntry>();
+  await Promise.all(
+    Array.from(fontMetaMap.entries()).map(async ([pdfFontName, meta]) => {
+      const entry = await registerDocumentFont(
+        pageIndex,
+        pdfFontName,
+        meta,
+        sampleTextByFont.get(pdfFontName) ?? ''
+      );
+      const upgradedW = visuallyUpgradedWeightByFont.get(pdfFontName);
+      if (upgradedW && upgradedW > entry.weight) {
+        refineDocumentFontStyle(entry.id, upgradedW, entry.fallbackFamily);
+      }
+      docFontByPdfName.set(pdfFontName, entry);
+    })
+  );
 
   // Sort runs top-to-bottom, then left-to-right within same baseline tolerance
   runs.sort((a, b) => {
@@ -294,6 +333,7 @@ export async function extractTextBlocksFromPage(
     const sameStyle =
       prev.fontFamily === run.fontFamily &&
       prev.bold === run.bold &&
+      prev.fontWeight === run.fontWeight &&
       prev.italic === run.italic;
 
     const prevRight = prev.x + prev.width;
@@ -328,7 +368,7 @@ export async function extractTextBlocksFromPage(
     }
   }
 
-  // Ensure needed browser TTF variants are loaded before running metric width calibration
+  // Ensure needed browser bundled TTF variants are loaded as fallback before width calibration
   const variantsToLoad = new Set<string>();
   const loadPromises: Promise<void>[] = [];
   for (const g of grouped) {
@@ -349,7 +389,7 @@ export async function extractTextBlocksFromPage(
   }
   await Promise.all(loadPromises);
 
-  // Convert grouped runs to finalized TextBlocks with calibrated font + tracking
+  // Convert grouped runs to finalized TextBlocks with exact embedded font + 0.1pt size precision
   const blocks: TextBlock[] = grouped.map((g, idx) => {
     const colors = sampleBoxColors(
       sampleCanvas,
@@ -360,16 +400,27 @@ export async function extractTextBlocksFromPage(
       g.height
     );
 
-    const roundedFs = Math.round(g.fontSize * 2) / 2;
+    // Keep 0.1pt precision so small fonts (e.g. 8.2pt -> 8.5pt) never visibly jump in size
+    const preciseFs = Math.round(g.fontSize * 10) / 10;
     const trimmedText = g.str.replace(/\s+$/, '');
+    const docFont = docFontByPdfName.get(g.pdfFontName);
+    const activeDocFontId =
+      docFont && (docFont.hasEmbeddedData || docFont.webFontSlug)
+        ? docFont.id
+        : undefined;
+    const activeWebSlug = docFont?.webFontSlug ?? null;
+
     const calibrated = calibrateFontAndSpacing(
       trimmedText,
       g.width,
-      roundedFs,
+      preciseFs,
       g.fontFamily,
       g.familyConfidence,
       g.bold,
-      g.italic
+      g.italic,
+      activeDocFontId,
+      activeWebSlug,
+      g.fontWeight
     );
 
     return {
@@ -382,8 +433,11 @@ export async function extractTextBlocksFromPage(
       origHeight: g.height,
       origBaselineY: g.baselineY,
       origText: trimmedText,
-      origFontSize: roundedFs,
+      origFontSize: preciseFs,
       origFontFamily: calibrated.fontFamily,
+      origDocFontId: activeDocFontId,
+      origFontWeight: g.fontWeight,
+      origWebFontSlug: activeWebSlug,
       origBold: g.bold,
       origItalic: g.italic,
       origColor: colors.textColor,
@@ -395,8 +449,11 @@ export async function extractTextBlocksFromPage(
       y: g.y,
       width: g.width,
       height: g.height,
-      fontSize: roundedFs,
+      fontSize: preciseFs,
       fontFamily: calibrated.fontFamily,
+      docFontId: activeDocFontId,
+      fontWeight: g.fontWeight,
+      webFontSlug: activeWebSlug,
       bold: g.bold,
       italic: g.italic,
       color: colors.textColor,
@@ -412,3 +469,4 @@ export async function extractTextBlocksFromPage(
 
   return { blocks, isLikelyScan };
 }
+

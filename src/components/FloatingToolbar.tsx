@@ -8,11 +8,22 @@ import {
   RotateCcw,
   Trash2,
 } from 'lucide-react';
-import type { CoverMode, FontFamily, OverlayItem, TextBlock } from '../types/editor';
+import type {
+  CoverMode,
+  FontFamily,
+  OverlayItem,
+  TextBlock,
+} from '../types/editor';
 import { useEditorStore } from '../store/editorStore';
 import { getT } from '../i18n/translations';
 import { getPageCanvas } from '../engine/canvasRegistry';
 import { sampleBackgroundHex } from '../engine/backgroundPatch';
+import {
+  findDocumentFontVariant,
+  getDocumentFont,
+} from '../engine/documentFontRegistry';
+import { formatWeightLabel } from '../engine/fontInspector';
+import { ensureWebFontLoaded } from '../engine/webFontLoader';
 
 interface FloatingToolbarProps {
   pageIndex: number;
@@ -30,6 +41,7 @@ export const FloatingToolbar: React.FC<FloatingToolbarProps> = ({
   selectedOverlay,
 }) => {
   const locale = useEditorStore((s) => s.locale);
+  const documentFonts = useEditorStore((s) => s.documentFonts);
   const updateTextBlock = useEditorStore((s) => s.updateTextBlock);
   const resetTextBlock = useEditorStore((s) => s.resetTextBlock);
   const deleteTextBlock = useEditorStore((s) => s.deleteTextBlock);
@@ -49,7 +61,7 @@ export const FloatingToolbar: React.FC<FloatingToolbarProps> = ({
   const topPx = scaledTop - 58;
 
   const pagePxWidth = pageWidth * scale;
-  const estToolbarW = selectedOverlay?.kind === 'image' ? 96 : 430;
+  const estToolbarW = selectedOverlay?.kind === 'image' ? 96 : 450;
   const centerPx = (anchorX + anchorW / 2) * scale;
   const leftPx = Math.max(
     4,
@@ -69,19 +81,211 @@ export const FloatingToolbar: React.FC<FloatingToolbarProps> = ({
     left: `${leftPx}px`,
   };
 
-  const renderFontOptions = () => (
+  const resolveSelectedFontValue = (
+    docFontId: string | undefined,
+    webFontSlug: string | null | undefined,
+    fontFamily: FontFamily
+  ): { value: string; extraDocOption?: { value: string; label: string } } => {
+    if (docFontId) {
+      if (documentFonts.some((f) => f.id === docFontId)) {
+        return { value: `doc:${docFontId}` };
+      }
+      const entry = getDocumentFont(docFontId);
+      if (entry) {
+        // Match deduplicated representative in dropdown if multi-page subset
+        const rep = documentFonts.find(
+          (f) =>
+            entry.baseFamilyName &&
+            f.baseFamilyName.toLowerCase() === entry.baseFamilyName.toLowerCase() &&
+            f.weight === entry.weight &&
+            f.italic === entry.italic
+        );
+        if (rep) {
+          return { value: `doc:${rep.id}` };
+        }
+        return {
+          value: `doc:${entry.id}`,
+          extraDocOption: { value: `doc:${entry.id}`, label: entry.displayName },
+        };
+      }
+    }
+    if (webFontSlug) {
+      // User toggled Bold/Italic on a document font to a variant loaded from Fontsource
+      const baseMatch = documentFonts.find((f) => f.webFontSlug === webFontSlug);
+      const baseLabel = baseMatch?.baseFamilyName || webFontSlug;
+      return {
+        value: `web:${webFontSlug}`,
+        extraDocOption: { value: `web:${webFontSlug}`, label: baseLabel },
+      };
+    }
+    return { value: `std:${fontFamily}` };
+  };
+
+  const renderFontOptions = (
+    extraDocOption?: { value: string; label: string },
+    extraWeight?: number,
+    extraItalic?: boolean
+  ) => (
     <>
-      <option value="arial">{t.fontArial}</option>
-      <option value="times">{t.fontTimes}</option>
-      <option value="modern">{t.fontModern}</option>
-      <option value="georgia">{t.fontGeorgia}</option>
-      <option value="mono">{t.fontMono}</option>
+      {(documentFonts.length > 0 || extraDocOption) && (
+        <optgroup label={t.fontGroupDocument}>
+          {extraDocOption && (
+            <option value={extraDocOption.value}>
+              {extraDocOption.value.startsWith('web:') && extraWeight
+                ? `${extraDocOption.label}${
+                    formatWeightLabel(extraWeight, Boolean(extraItalic))
+                      ? ` ${formatWeightLabel(extraWeight, Boolean(extraItalic))}`
+                      : ''
+                  }`
+                : extraDocOption.label}
+            </option>
+          )}
+          {documentFonts.map((f) => (
+            <option key={f.id} value={`doc:${f.id}`}>
+              {f.displayName}
+            </option>
+          ))}
+        </optgroup>
+      )}
+      <optgroup label={t.fontGroupStandard}>
+        <option value="std:arial">{t.fontArial}</option>
+        <option value="std:times">{t.fontTimes}</option>
+        <option value="std:modern">{t.fontModern}</option>
+        <option value="std:georgia">{t.fontGeorgia}</option>
+        <option value="std:mono">{t.fontMono}</option>
+      </optgroup>
     </>
   );
 
   // --- TEXT BLOCK TOOLBAR ---
   if (selectedTextBlock) {
     const b = selectedTextBlock;
+    const activeWeight = b.fontWeight || (b.bold ? 700 : 400);
+    const { value: selectValue, extraDocOption } = resolveSelectedFontValue(
+      b.docFontId,
+      b.webFontSlug,
+      b.fontFamily
+    );
+
+    const handleBlockFontChange = (val: string) => {
+      if (val.startsWith('doc:')) {
+        const docFont = getDocumentFont(val.slice(4));
+        if (!docFont) return;
+        if (docFont.webFontSlug) {
+          void ensureWebFontLoaded(
+            docFont.webFontSlug,
+            docFont.weight,
+            docFont.italic,
+            b.text
+          );
+        }
+        updateTextBlock(
+          pageIndex,
+          b.id,
+          {
+            docFontId: docFont.id,
+            fontFamily: docFont.fallbackFamily,
+            fontWeight: docFont.weight,
+            webFontSlug: docFont.webFontSlug,
+            bold: docFont.weight >= 600,
+            italic: docFont.italic,
+          },
+          true
+        );
+      } else if (val.startsWith('std:')) {
+        const fam = val.slice(4) as FontFamily;
+        updateTextBlock(
+          pageIndex,
+          b.id,
+          {
+            docFontId: undefined,
+            webFontSlug: null,
+            fontFamily: fam,
+            fontWeight: b.bold ? 700 : 400,
+          },
+          true
+        );
+      }
+    };
+
+    const handleBlockStyleToggle = (nextBold: boolean, nextItalic: boolean) => {
+      // If returning to the block's exact original style, restore its original embedded PDF font
+      if (
+        b.origDocFontId &&
+        nextBold === b.origBold &&
+        nextItalic === b.origItalic &&
+        (b.docFontId === b.origDocFontId || b.webFontSlug === b.origWebFontSlug)
+      ) {
+        updateTextBlock(
+          pageIndex,
+          b.id,
+          {
+            docFontId: b.origDocFontId,
+            fontWeight: b.origFontWeight,
+            webFontSlug: b.origWebFontSlug,
+            bold: nextBold,
+            italic: nextItalic,
+          },
+          true
+        );
+        return;
+      }
+
+      const currentDoc = getDocumentFont(b.docFontId) ?? getDocumentFont(b.origDocFontId);
+      const baseFamily = currentDoc?.baseFamilyName || '';
+      const activeSlug = b.webFontSlug ?? currentDoc?.webFontSlug ?? null;
+
+      // Check if this PDF already embeds the requested Bold/Italic variant of the same family
+      if (baseFamily && (b.docFontId || b.webFontSlug)) {
+        const siblingVariant = findDocumentFontVariant(
+          baseFamily,
+          nextBold,
+          nextItalic
+        );
+        if (siblingVariant) {
+          if (siblingVariant.webFontSlug) {
+            void ensureWebFontLoaded(
+              siblingVariant.webFontSlug,
+              siblingVariant.weight,
+              siblingVariant.italic,
+              b.text
+            );
+          }
+          updateTextBlock(
+            pageIndex,
+            b.id,
+            {
+              docFontId: siblingVariant.id,
+              fontFamily: siblingVariant.fallbackFamily,
+              fontWeight: siblingVariant.weight,
+              webFontSlug: siblingVariant.webFontSlug,
+              bold: nextBold,
+              italic: nextItalic,
+            },
+            true
+          );
+          return;
+        }
+      }
+
+      const nextWeight = nextBold ? 700 : 400;
+      if (activeSlug) {
+        void ensureWebFontLoaded(activeSlug, nextWeight, nextItalic, b.text);
+      }
+      updateTextBlock(
+        pageIndex,
+        b.id,
+        {
+          docFontId: undefined,
+          fontWeight: nextWeight,
+          webFontSlug: activeSlug,
+          bold: nextBold,
+          italic: nextItalic,
+        },
+        true
+      );
+    };
+
     return (
       <div
         style={containerStyle}
@@ -89,20 +293,13 @@ export const FloatingToolbar: React.FC<FloatingToolbarProps> = ({
         onClick={(e) => e.stopPropagation()}
         className="absolute z-40 flex items-center gap-1 px-2 py-1.5 rounded-xl bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-700 shadow-lg shadow-black/12 text-zinc-700 dark:text-zinc-200 whitespace-nowrap"
       >
-        {/* Font family */}
+        {/* Font family (Document embedded fonts first, then standard bundled fonts) */}
         <select
-          value={b.fontFamily}
-          onChange={(e) =>
-            updateTextBlock(
-              pageIndex,
-              b.id,
-              { fontFamily: e.target.value as FontFamily },
-              true
-            )
-          }
-          className="h-7 px-1.5 rounded-md bg-zinc-100 dark:bg-zinc-800 text-xs font-medium outline-none cursor-pointer"
+          value={selectValue}
+          onChange={(e) => handleBlockFontChange(e.target.value)}
+          className="h-7 max-w-[160px] px-1.5 rounded-md bg-zinc-100 dark:bg-zinc-800 text-xs font-medium outline-none cursor-pointer truncate"
         >
-          {renderFontOptions()}
+          {renderFontOptions(extraDocOption, activeWeight, b.italic)}
         </select>
 
         {/* Font size */}
@@ -116,7 +313,7 @@ export const FloatingToolbar: React.FC<FloatingToolbarProps> = ({
               updateTextBlock(
                 pageIndex,
                 b.id,
-                { fontSize: Math.max(5, Math.round((b.fontSize - 0.5) * 2) / 2) },
+                { fontSize: Math.max(5, Math.round((b.fontSize - 0.5) * 10) / 10) },
                 true
               )
             }
@@ -133,7 +330,7 @@ export const FloatingToolbar: React.FC<FloatingToolbarProps> = ({
               updateTextBlock(
                 pageIndex,
                 b.id,
-                { fontSize: Math.min(96, Math.round((b.fontSize + 0.5) * 2) / 2) },
+                { fontSize: Math.min(96, Math.round((b.fontSize + 0.5) * 10) / 10) },
                 true
               )
             }
@@ -143,11 +340,11 @@ export const FloatingToolbar: React.FC<FloatingToolbarProps> = ({
           </button>
         </div>
 
-        {/* Bold / Italic (all 5 families now have full Bold + Italic TTFs) */}
+        {/* Bold / Italic */}
         <button
           type="button"
           title={t.bold}
-          onClick={() => updateTextBlock(pageIndex, b.id, { bold: !b.bold }, true)}
+          onClick={() => handleBlockStyleToggle(!b.bold, b.italic)}
           className={`w-7 h-7 rounded-md flex items-center justify-center cursor-pointer transition-colors ${
             b.bold
               ? 'bg-blue-600 text-white'
@@ -160,9 +357,7 @@ export const FloatingToolbar: React.FC<FloatingToolbarProps> = ({
         <button
           type="button"
           title={t.italic}
-          onClick={() =>
-            updateTextBlock(pageIndex, b.id, { italic: !b.italic }, true)
-          }
+          onClick={() => handleBlockStyleToggle(b.bold, !b.italic)}
           className={`w-7 h-7 rounded-md flex items-center justify-center cursor-pointer transition-colors ${
             b.italic
               ? 'bg-blue-600 text-white'
@@ -263,6 +458,109 @@ export const FloatingToolbar: React.FC<FloatingToolbarProps> = ({
 
   if (selectedOverlay.kind === 'text') {
     const o = selectedOverlay;
+    const activeWeight = o.fontWeight || (o.bold ? 700 : 400);
+    const { value: selectValue, extraDocOption } = resolveSelectedFontValue(
+      o.docFontId,
+      o.webFontSlug,
+      o.fontFamily
+    );
+
+    const handleOverlayFontChange = (val: string) => {
+      if (val.startsWith('doc:')) {
+        const docFont = getDocumentFont(val.slice(4));
+        if (!docFont) return;
+        if (docFont.webFontSlug) {
+          void ensureWebFontLoaded(
+            docFont.webFontSlug,
+            docFont.weight,
+            docFont.italic,
+            o.text
+          );
+        }
+        updateOverlay(
+          pageIndex,
+          o.id,
+          {
+            docFontId: docFont.id,
+            fontFamily: docFont.fallbackFamily,
+            fontWeight: docFont.weight,
+            webFontSlug: docFont.webFontSlug,
+            bold: docFont.weight >= 600,
+            italic: docFont.italic,
+          },
+          true
+        );
+      } else if (val.startsWith('std:')) {
+        const fam = val.slice(4) as FontFamily;
+        updateOverlay(
+          pageIndex,
+          o.id,
+          {
+            docFontId: undefined,
+            webFontSlug: null,
+            fontFamily: fam,
+            fontWeight: o.bold ? 700 : 400,
+          },
+          true
+        );
+      }
+    };
+
+    const handleOverlayStyleToggle = (nextBold: boolean, nextItalic: boolean) => {
+      const currentDoc = getDocumentFont(o.docFontId);
+      const baseFamily = currentDoc?.baseFamilyName || '';
+      const activeSlug = o.webFontSlug ?? currentDoc?.webFontSlug ?? null;
+
+      if (baseFamily) {
+        const siblingVariant = findDocumentFontVariant(
+          baseFamily,
+          nextBold,
+          nextItalic
+        );
+        if (siblingVariant) {
+          if (siblingVariant.webFontSlug) {
+            void ensureWebFontLoaded(
+              siblingVariant.webFontSlug,
+              siblingVariant.weight,
+              siblingVariant.italic,
+              o.text
+            );
+          }
+          updateOverlay(
+            pageIndex,
+            o.id,
+            {
+              docFontId: siblingVariant.id,
+              fontFamily: siblingVariant.fallbackFamily,
+              fontWeight: siblingVariant.weight,
+              webFontSlug: siblingVariant.webFontSlug,
+              bold: nextBold,
+              italic: nextItalic,
+            },
+            true
+          );
+          return;
+        }
+      }
+
+      const nextWeight = nextBold ? 700 : 400;
+      if (activeSlug) {
+        void ensureWebFontLoaded(activeSlug, nextWeight, nextItalic, o.text);
+      }
+      updateOverlay(
+        pageIndex,
+        o.id,
+        {
+          docFontId: undefined,
+          fontWeight: nextWeight,
+          webFontSlug: activeSlug,
+          bold: nextBold,
+          italic: nextItalic,
+        },
+        true
+      );
+    };
+
     return (
       <div
         style={containerStyle}
@@ -271,18 +569,11 @@ export const FloatingToolbar: React.FC<FloatingToolbarProps> = ({
         className="absolute z-40 flex items-center gap-1 px-2 py-1.5 rounded-xl bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-700 shadow-lg shadow-black/12 text-zinc-700 dark:text-zinc-200 whitespace-nowrap"
       >
         <select
-          value={o.fontFamily}
-          onChange={(e) =>
-            updateOverlay(
-              pageIndex,
-              o.id,
-              { fontFamily: e.target.value as FontFamily },
-              true
-            )
-          }
-          className="h-7 px-1.5 rounded-md bg-zinc-100 dark:bg-zinc-800 text-xs font-medium outline-none cursor-pointer"
+          value={selectValue}
+          onChange={(e) => handleOverlayFontChange(e.target.value)}
+          className="h-7 max-w-[160px] px-1.5 rounded-md bg-zinc-100 dark:bg-zinc-800 text-xs font-medium outline-none cursor-pointer truncate"
         >
-          {renderFontOptions()}
+          {renderFontOptions(extraDocOption, activeWeight, o.italic)}
         </select>
 
         <div className="flex items-center rounded-md bg-zinc-100 dark:bg-zinc-800 h-7 px-0.5">
@@ -322,7 +613,7 @@ export const FloatingToolbar: React.FC<FloatingToolbarProps> = ({
         <button
           type="button"
           title={t.bold}
-          onClick={() => updateOverlay(pageIndex, o.id, { bold: !o.bold }, true)}
+          onClick={() => handleOverlayStyleToggle(!o.bold, o.italic)}
           className={`w-7 h-7 rounded-md flex items-center justify-center cursor-pointer ${
             o.bold ? 'bg-blue-600 text-white' : 'hover:bg-zinc-100 dark:hover:bg-zinc-800'
           }`}
@@ -333,7 +624,7 @@ export const FloatingToolbar: React.FC<FloatingToolbarProps> = ({
         <button
           type="button"
           title={t.italic}
-          onClick={() => updateOverlay(pageIndex, o.id, { italic: !o.italic }, true)}
+          onClick={() => handleOverlayStyleToggle(o.bold, !o.italic)}
           className={`w-7 h-7 rounded-md flex items-center justify-center cursor-pointer ${
             o.italic ? 'bg-blue-600 text-white' : 'hover:bg-zinc-100 dark:hover:bg-zinc-800'
           }`}

@@ -41,6 +41,8 @@ export const translations = {
     themeDark: 'Тёмная тема',
 
     // Floating toolbar
+    fontGroupDocument: 'Шрифты документа',
+    fontGroupStandard: 'Стандартные шрифты',
     fontArial: 'Arial (Sans)',
     fontTimes: 'Times (Serif)',
     fontModern: 'Modern (Noto)',
@@ -148,6 +150,8 @@ export const translations = {
     themeDark: 'Dark theme',
 
     // Floating toolbar
+    fontGroupDocument: 'Document fonts',
+    fontGroupStandard: 'Standard fonts',
     fontArial: 'Arial (Sans)',
     fontTimes: 'Times (Serif)',
     fontModern: 'Modern (Noto)',

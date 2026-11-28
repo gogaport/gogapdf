@@ -191,7 +191,8 @@ export function sampleBoxColors(
   let textColor = '#111827';
   if (candidates.length >= 3) {
     candidates.sort((a, b) => b.dist - a.dist);
-    const topCount = Math.max(3, Math.floor(candidates.length * 0.22));
+    const topPct = rh <= 28 ? 0.14 : 0.2;
+    const topCount = Math.max(3, Math.floor(candidates.length * topPct));
     const top = candidates.slice(0, topCount);
     textColor = rgbToHex(
       median(top.map((c) => c.r)),

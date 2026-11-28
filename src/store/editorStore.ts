@@ -1,5 +1,6 @@
 import { create } from 'zustand';
 import type {
+  DocumentFontInfo,
   EditorSnapshot,
   Locale,
   OverlayItem,
@@ -12,6 +13,12 @@ import type {
 } from '../types/editor';
 import { createInpaintPatch } from '../engine/backgroundPatch';
 import { clearPageCanvases, getPageCanvas } from '../engine/canvasRegistry';
+import {
+  clearDocumentFonts,
+  listDocumentFontsForUi,
+} from '../engine/documentFontRegistry';
+import { clearFontMetricsCache } from '../engine/fontManager';
+import { onWebFontLoaded } from '../engine/webFontLoader';
 
 const MAX_HISTORY = 60;
 
@@ -76,6 +83,8 @@ interface EditorState {
   activePageIndex: number;
   textBlocks: Record<number, TextBlock[]>;
   overlays: Record<number, OverlayItem[]>;
+  documentFonts: DocumentFontInfo[];
+  fontRevision: number;
 
   // UI & Tools
   tool: ToolType;
@@ -108,6 +117,8 @@ interface EditorState {
   setOcrState: (state: Partial<OcrState>) => void;
   addToast: (text: string, variant?: ToastMessage['variant']) => void;
   dismissToast: (id: string) => void;
+  syncDocumentFonts: () => void;
+  bumpFontRevision: () => void;
 
   // Document lifecycle
   initDocument: (fileName: string, rawPdfBytes: Uint8Array, pages: PageMeta[]) => void;
@@ -154,6 +165,8 @@ export const useEditorStore = create<EditorState>((set, get) => ({
   activePageIndex: 0,
   textBlocks: {},
   overlays: {},
+  documentFonts: [],
+  fontRevision: 0,
 
   tool: 'select',
   zoom: 1.15,
@@ -211,8 +224,19 @@ export const useEditorStore = create<EditorState>((set, get) => ({
   dismissToast: (id) =>
     set((s) => ({ toasts: s.toasts.filter((t) => t.id !== id) })),
 
+  syncDocumentFonts: () =>
+    set((s) => ({
+      documentFonts: listDocumentFontsForUi(),
+      fontRevision: s.fontRevision + 1,
+    })),
+
+  bumpFontRevision: () =>
+    set((s) => ({ fontRevision: s.fontRevision + 1 })),
+
   initDocument: (fileName, rawPdfBytes, pages) => {
     clearPageCanvases();
+    clearDocumentFonts();
+    clearFontMetricsCache();
     set({
       fileName,
       rawPdfBytes,
@@ -220,6 +244,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
       activePageIndex: 0,
       textBlocks: {},
       overlays: {},
+      documentFonts: [],
       tool: 'select',
       selection: null,
       editingId: null,
@@ -232,6 +257,8 @@ export const useEditorStore = create<EditorState>((set, get) => ({
 
   closeDocument: () => {
     clearPageCanvases();
+    clearDocumentFonts();
+    clearFontMetricsCache();
     set({
       fileName: null,
       rawPdfBytes: null,
@@ -239,6 +266,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
       activePageIndex: 0,
       textBlocks: {},
       overlays: {},
+      documentFonts: [],
       selection: null,
       editingId: null,
       past: [],
@@ -253,6 +281,8 @@ export const useEditorStore = create<EditorState>((set, get) => ({
         // Don't overwrite if user already ran OCR or edited blocks on this page
         [pageIndex]: s.textBlocks[pageIndex]?.length ? s.textBlocks[pageIndex] : blocks,
       },
+      documentFonts: listDocumentFontsForUi(),
+      fontRevision: s.fontRevision + 1,
       pages: s.pages.map((p) =>
         p.pageIndex === pageIndex
           ? { ...p, isLikelyScan, textCount: blocks.length }
@@ -321,6 +351,8 @@ export const useEditorStore = create<EditorState>((set, get) => ({
         merged.isDeleted ||
         merged.text !== merged.origText ||
         merged.fontFamily !== merged.origFontFamily ||
+        merged.docFontId !== merged.origDocFontId ||
+        merged.fontWeight !== merged.origFontWeight ||
         merged.fontSize !== merged.origFontSize ||
         merged.bold !== merged.origBold ||
         merged.italic !== merged.origItalic ||
@@ -362,6 +394,9 @@ export const useEditorStore = create<EditorState>((set, get) => ({
                 height: b.origHeight,
                 fontSize: b.origFontSize,
                 fontFamily: b.origFontFamily,
+                docFontId: b.origDocFontId,
+                fontWeight: b.origFontWeight,
+                webFontSlug: b.origWebFontSlug,
                 bold: b.origBold,
                 italic: b.origItalic,
                 color: b.origColor,
@@ -521,3 +556,10 @@ export const useEditorStore = create<EditorState>((set, get) => ({
     return count;
   },
 }));
+
+// Re-render and clear baseline metric cache whenever an on-demand companion web font finishes loading
+onWebFontLoaded(() => {
+  clearFontMetricsCache();
+  useEditorStore.getState().bumpFontRevision();
+});
+

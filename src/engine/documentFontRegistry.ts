@@ -1,0 +1,299 @@
+import type { DocumentFontInfo, FontFamily } from '../types/editor';
+import { formatWeightLabel, type InspectedFontStyle } from './fontInspector';
+import { rebuildEmbeddedSfnt } from './sfntRebuilder';
+import {
+  ensureWebFontLoaded,
+  getWebFontCssFamily,
+  resolveWebFontSlug,
+} from './webFontLoader';
+
+export interface DocumentFontEntry extends DocumentFontInfo {
+  sfntBytes: Uint8Array | null;
+  charset: Set<number>;
+  ascentRatio: number;
+  descentRatio: number;
+  fontFace: FontFace | null;
+}
+
+const entriesById = new Map<string, DocumentFontEntry>();
+let nextCssIndex = 1;
+let unnamedCounter = 1;
+
+function makeDocFontId(pageIndex: number, pdfFontName: string, isCommon: boolean): string {
+  const safe = pdfFontName.replace(/[^a-zA-Z0-9_-]/g, '_');
+  return isCommon ? `docfont-${safe}` : `docfont-p${pageIndex}-${safe}`;
+}
+
+/**
+ * Extract, repair, and register an embedded PDF font into the document font registry
+ * and browser `document.fonts` (FontFaceSet), plus kick off loading its exact full-charset
+ * Fontsource companion for any newly typed characters missing from the PDF subset.
+ */
+export async function registerDocumentFont(
+  pageIndex: number,
+  pdfFontName: string,
+  inspected: InspectedFontStyle,
+  sampleText = ''
+): Promise<DocumentFontEntry> {
+  const id = makeDocFontId(pageIndex, pdfFontName, inspected.isFromCommonObjs);
+  const existing = entriesById.get(id);
+  if (existing) {
+    if (existing.webFontSlug && sampleText) {
+      // Non-blocking check in case new script (e.g. Cyrillic) appeared on another page
+      void ensureWebFontLoaded(
+        existing.webFontSlug,
+        existing.weight,
+        existing.italic,
+        sampleText
+      );
+    }
+    return existing;
+  }
+
+  const rebuilt = inspected.fontObj ? rebuildEmbeddedSfnt(inspected.fontObj) : null;
+  const cssFamily = `GogaDocFont_${nextCssIndex++}`;
+
+  let fontFace: FontFace | null = null;
+  let hasEmbeddedData = false;
+
+  if (
+    rebuilt &&
+    typeof document !== 'undefined' &&
+    typeof FontFace !== 'undefined'
+  ) {
+    try {
+      const face = new FontFace(cssFamily, rebuilt.sfntBytes.slice(), {
+        weight: '100 900',
+        style: inspected.italic ? 'italic' : 'normal',
+      });
+      await face.load();
+      document.fonts.add(face);
+      fontFace = face;
+      hasEmbeddedData = true;
+    } catch {
+      // Browser OTS rejected this embedded binary; fall back seamlessly to web/bundled companion
+      fontFace = null;
+      hasEmbeddedData = false;
+    }
+  } else if (rebuilt) {
+    // Non-browser environment (e.g. Node tests)
+    hasEmbeddedData = true;
+  }
+
+  let webFontSlug = resolveWebFontSlug(inspected.baseFamilyName);
+  // If font name was obfuscated but weight is non-standard (300/500/600/800),
+  // pick a clean weight-rich companion slug so missing glyphs match exact stroke weight
+  if (!webFontSlug && ![400, 700].includes(inspected.exactWeight)) {
+    if (inspected.family === 'mono') webFontSlug = 'jetbrains-mono';
+    else if (inspected.family === 'times' || inspected.family === 'georgia') webFontSlug = 'noto-serif';
+    else webFontSlug = 'inter';
+  }
+
+  let displayName = inspected.displayName;
+  if (!displayName) {
+    const wTag = formatWeightLabel(inspected.exactWeight, inspected.italic);
+    const num = unnamedCounter++;
+    displayName = wTag ? `PDF Font ${num} (${wTag})` : `PDF Font ${num}`;
+  }
+
+  const entry: DocumentFontEntry = {
+    id,
+    pdfFontName,
+    displayName,
+    baseFamilyName: inspected.baseFamilyName,
+    cssFamily,
+    weight: inspected.exactWeight,
+    italic: inspected.italic,
+    fallbackFamily: inspected.family,
+    webFontSlug,
+    hasEmbeddedData,
+    // `@pdf-lib/fontkit` reliably embeds TrueType (`glyf`+`loca`) SFNTs; PDF.js-compiled CFF `OTTO`
+    // can fail fontkit's CFF subsetter so export verifies/falls back cleanly
+    canEmbedInPdf: Boolean(rebuilt && rebuilt.isTrueType),
+    glyphCount: rebuilt?.glyphCount ?? 0,
+    sfntBytes: rebuilt?.sfntBytes ?? null,
+    charset: rebuilt?.charset ?? new Set<number>(),
+    ascentRatio: rebuilt?.ascentRatio ?? 0.89,
+    descentRatio: rebuilt?.descentRatio ?? 0.22,
+    fontFace,
+  };
+
+  entriesById.set(id, entry);
+
+  // Kick off companion full-charset web font download in background (non-blocking for instant render!)
+  // When it finishes, webFontLoader notifies subscribers to re-render missing glyphs cleanly.
+  if (entry.webFontSlug) {
+    void ensureWebFontLoaded(
+      entry.webFontSlug,
+      entry.weight,
+      entry.italic,
+      sampleText
+    );
+  }
+
+  return entry;
+}
+
+/**
+ * Update a document font's weight/label if visual stroke-thickness analysis refined it
+ * (e.g. an obfuscated font name detected as visually Bold).
+ */
+export function refineDocumentFontStyle(
+  id: string,
+  weight: number,
+  fallbackFamily: FontFamily
+) {
+  const entry = entriesById.get(id);
+  if (!entry) return;
+  entry.fallbackFamily = fallbackFamily;
+  if (weight !== entry.weight) {
+    entry.weight = weight;
+    if (entry.baseFamilyName) {
+      const wTag = formatWeightLabel(weight, entry.italic);
+      entry.displayName = wTag ? `${entry.baseFamilyName} ${wTag}` : entry.baseFamilyName;
+    }
+    if (entry.webFontSlug) {
+      void ensureWebFontLoaded(entry.webFontSlug, weight, entry.italic);
+    }
+  }
+}
+
+export function getDocumentFont(id: string | undefined): DocumentFontEntry | undefined {
+  if (!id) return undefined;
+  return entriesById.get(id);
+}
+
+/**
+ * Return other embedded subsets in the same PDF that share the exact same family, weight & italic
+ * (common in multi-page PDFs where each page embeds a separate subset of the same typeface).
+ */
+export function getSiblingDocumentFonts(entry: DocumentFontEntry): DocumentFontEntry[] {
+  if (!entry.baseFamilyName) return [];
+  const normBase = entry.baseFamilyName.toLowerCase();
+  const siblings: DocumentFontEntry[] = [];
+  for (const other of entriesById.values()) {
+    if (other.id === entry.id || !other.hasEmbeddedData) continue;
+    if (
+      other.baseFamilyName.toLowerCase() === normBase &&
+      other.weight === entry.weight &&
+      other.italic === entry.italic
+    ) {
+      siblings.push(other);
+    }
+  }
+  return siblings;
+}
+
+/**
+ * Find a matching embedded variant in the same PDF family when the user toggles Bold or Italic.
+ */
+export function findDocumentFontVariant(
+  baseFamilyName: string,
+  targetBold: boolean,
+  targetItalic: boolean
+): DocumentFontEntry | undefined {
+  if (!baseFamilyName) return undefined;
+  const normBase = baseFamilyName.toLowerCase();
+  let best: DocumentFontEntry | undefined;
+  let bestDist = Infinity;
+  const targetWeight = targetBold ? 700 : 400;
+
+  for (const cand of entriesById.values()) {
+    if (!cand.hasEmbeddedData) continue;
+    if (cand.baseFamilyName.toLowerCase() !== normBase) continue;
+    if (cand.italic !== targetItalic) continue;
+    const isCandBold = cand.weight >= 600;
+    if (isCandBold !== targetBold) continue;
+
+    const dist = Math.abs(cand.weight - targetWeight);
+    if (dist < bestDist) {
+      bestDist = dist;
+      best = cand;
+    }
+  }
+  return best;
+}
+
+/**
+ * List unique UI-ready document font choices for the font selector dropdown.
+ * Deduplicates multi-page subsets of the identical family + weight + italic
+ * by keeping the subset with the largest glyph coverage.
+ */
+export function listDocumentFontsForUi(): DocumentFontInfo[] {
+  const bestByKey = new Map<string, DocumentFontEntry>();
+
+  for (const entry of entriesById.values()) {
+    // Only surface fonts that either have embedded outlines OR a matched web font
+    if (!entry.hasEmbeddedData && !entry.webFontSlug) continue;
+    const dedupKey = entry.baseFamilyName
+      ? `${entry.baseFamilyName.toLowerCase()}|${entry.weight}|${entry.italic ? 1 : 0}`
+      : entry.id;
+    const prev = bestByKey.get(dedupKey);
+    if (!prev || entry.glyphCount > prev.glyphCount) {
+      bestByKey.set(dedupKey, entry);
+    }
+  }
+
+  return Array.from(bestByKey.values()).map((e) => ({
+    id: e.id,
+    pdfFontName: e.pdfFontName,
+    displayName: e.displayName,
+    baseFamilyName: e.baseFamilyName,
+    cssFamily: e.cssFamily,
+    weight: e.weight,
+    italic: e.italic,
+    fallbackFamily: e.fallbackFamily,
+    webFontSlug: e.webFontSlug,
+    hasEmbeddedData: e.hasEmbeddedData,
+    canEmbedInPdf: e.canEmbedInPdf,
+    glyphCount: e.glyphCount,
+  }));
+}
+
+/**
+ * Build the complete CSS `font-family` fallback stack for an editable text block:
+ *   1) Exact embedded PDF font (plus multi-page sibling subsets)
+ *   2) Exact matched Fontsource companion web font at exact numeric weight
+ *   3) Bundled local TTF family fallback
+ */
+export function buildCssFontStack(
+  docFontId: string | undefined,
+  webFontSlug: string | null | undefined,
+  fallbackCss: string,
+  weight: number,
+  italic: boolean
+): string {
+  const parts: string[] = [];
+
+  const docFont = getDocumentFont(docFontId);
+  if (docFont?.hasEmbeddedData) {
+    parts.push(`'${docFont.cssFamily}'`);
+    for (const sib of getSiblingDocumentFonts(docFont)) {
+      parts.push(`'${sib.cssFamily}'`);
+    }
+  }
+
+  const effectiveSlug = webFontSlug ?? docFont?.webFontSlug;
+  if (effectiveSlug) {
+    parts.push(`'${getWebFontCssFamily(effectiveSlug, weight, italic)}'`);
+  }
+
+  parts.push(fallbackCss);
+  return parts.join(', ');
+}
+
+export function clearDocumentFonts() {
+  if (typeof document !== 'undefined' && 'fonts' in document) {
+    for (const entry of entriesById.values()) {
+      if (entry.fontFace) {
+        try {
+          document.fonts.delete(entry.fontFace);
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+  entriesById.clear();
+  unnamedCounter = 1;
+}

@@ -1,9 +1,12 @@
 import * as pdfjsLib from 'pdfjs-dist';
 import type { PDFPageProxy } from './pdfLoader';
 import type { FontFamily } from '../types/editor';
+import type { PdfJsFontLike } from './sfntRebuilder';
+import { extractBaseFamilyName } from './webFontLoader';
 
 export interface OpenTypeMeta {
   bold: boolean | null;
+  weightClass: number | null;
   italic: boolean | null;
   mono: boolean | null;
   serif: boolean | null;
@@ -14,9 +17,14 @@ export interface InspectedFontStyle {
   family: FontFamily;
   familyConfidence: 'exact' | 'category' | 'unknown';
   bold: boolean;
+  exactWeight: number;
   boldCertainty: 'explicit' | 'unknown';
   italic: boolean;
   rawName: string;
+  baseFamilyName: string;
+  displayName: string;
+  fontObj: PdfJsFontLike | null;
+  isFromCommonObjs: boolean;
 }
 
 /**
@@ -27,6 +35,7 @@ export interface InspectedFontStyle {
 export function parseOpenTypeMeta(data: Uint8Array): OpenTypeMeta {
   const result: OpenTypeMeta = {
     bold: null,
+    weightClass: null,
     italic: null,
     mono: null,
     serif: null,
@@ -77,21 +86,33 @@ export function parseOpenTypeMeta(data: Uint8Array): OpenTypeMeta {
     const os2 = tables.get('OS/2');
     if (os2 && os2.length >= 64) {
       const o = os2.offset;
+      // PDF.js's createOS2Table writes a synthetic OS/2 with achVendID = '*21*' (0x2a32312a)
+      // and hardcoded usWeightClass = 500; skip weight/family from synthetic OS/2 tables!
+      const vendId = view.getUint32(o + 58, false);
+      const isPdfJsSyntheticOs2 = vendId === 0x2a32312a;
+
       const weightClass = view.getUint16(o + 4, false);
       const familyClass = view.getInt16(o + 30, false) >> 8;
       const fsSelection = view.getUint16(o + 62, false);
 
-      if (weightClass >= 600 || (fsSelection & 0x20) !== 0) {
-        result.bold = true;
+      if (!isPdfJsSyntheticOs2) {
+        if (weightClass >= 100 && weightClass <= 950) {
+          result.weightClass = Math.min(900, Math.max(100, Math.round(weightClass / 100) * 100));
+        }
+        if (weightClass >= 600 || (fsSelection & 0x20) !== 0) {
+          result.bold = true;
+        }
       }
       if ((fsSelection & 0x01) !== 0 || (fsSelection & 0x200) !== 0) {
         result.italic = true;
       }
 
-      if (familyClass >= 1 && familyClass <= 7) {
-        result.serif = true;
-      } else if (familyClass === 8) {
-        result.serif = false;
+      if (!isPdfJsSyntheticOs2) {
+        if (familyClass >= 1 && familyClass <= 7) {
+          result.serif = true;
+        } else if (familyClass === 8) {
+          result.serif = false;
+        }
       }
 
       // PANOSE classification (10 bytes at offset 32)
@@ -99,11 +120,16 @@ export function parseOpenTypeMeta(data: Uint8Array): OpenTypeMeta {
       const pSerif = view.getUint8(o + 33);
       const pWeight = view.getUint8(o + 34);
       const pProp = view.getUint8(o + 35);
-      if (pFamily === 2) {
+      if (pProp === 9) result.mono = true;
+      if (!isPdfJsSyntheticOs2 && pFamily === 2) {
         if (pSerif >= 2 && pSerif <= 10) result.serif = true;
         else if (pSerif >= 11 && pSerif <= 15) result.serif = false;
-        if (pProp === 9) result.mono = true;
         if (pWeight >= 8) result.bold = true; // 8 = Bold, 9 = Black, 10 = ExtraBlack
+        if (result.weightClass === null && pWeight >= 2 && pWeight <= 11) {
+          // Per PANOSE 1.0 spec, both 5 (Book) and 6 (Medium) represent normal/400 body weight in Arial/Times/Liberation
+          const panoseWeights = [0, 0, 100, 200, 300, 400, 400, 600, 700, 800, 900, 900];
+          result.weightClass = panoseWeights[pWeight] || null;
+        }
       }
     }
 
@@ -180,13 +206,11 @@ export function parseOpenTypeMeta(data: Uint8Array): OpenTypeMeta {
   return result;
 }
 
-interface PdfJsFontObj {
-  name?: string;
+interface PdfJsFontObj extends PdfJsFontLike {
   bold?: boolean;
   black?: boolean;
   italic?: boolean;
   fallbackName?: string;
-  data?: Uint8Array;
   cssFontInfo?: {
     fontFamily?: string;
     fontWeight?: string;
@@ -199,26 +223,44 @@ interface PdfJsFontObj {
   } | null;
 }
 
-function getPdfJsFontObj(page: PDFPageProxy, fontName: string): PdfJsFontObj | null {
-  const candidates = [
-    (page as unknown as { commonObjs?: { has?: (k: string) => boolean; get?: (k: string) => unknown } })
-      .commonObjs,
-    (page as unknown as { objs?: { has?: (k: string) => boolean; get?: (k: string) => unknown } })
-      .objs,
+function getPdfJsFontObj(
+  page: PDFPageProxy,
+  fontName: string
+): { fontObj: PdfJsFontObj | null; isFromCommonObjs: boolean } {
+  const candidates: Array<{
+    store?: { has?: (k: string) => boolean; get?: (k: string) => unknown };
+    isCommon: boolean;
+  }> = [
+    {
+      store: (
+        page as unknown as {
+          commonObjs?: { has?: (k: string) => boolean; get?: (k: string) => unknown };
+        }
+      ).commonObjs,
+      isCommon: true,
+    },
+    {
+      store: (
+        page as unknown as {
+          objs?: { has?: (k: string) => boolean; get?: (k: string) => unknown };
+        }
+      ).objs,
+      isCommon: false,
+    },
   ];
 
-  for (const store of candidates) {
+  for (const { store, isCommon } of candidates) {
     if (!store || typeof store.get !== 'function') continue;
     try {
       if (typeof store.has !== 'function' || store.has(fontName)) {
         const obj = store.get(fontName) as PdfJsFontObj | undefined;
-        if (obj) return obj;
+        if (obj) return { fontObj: obj, isFromCommonObjs: isCommon };
       }
     } catch {
       // continue
     }
   }
-  return null;
+  return { fontObj: null, isFromCommonObjs: false };
 }
 
 function classifyFamilyFromName(
@@ -291,6 +333,67 @@ function classifyFamilyFromName(
   return { family: 'arial', confidence: 'unknown' };
 }
 
+function detectWeightFromName(combinedNames: string): number | null {
+  // Split CamelCase boundaries so "InterMedium" / "RobotoLight" / "LatoBlack" match cleanly
+  const normalized = combinedNames
+    .replace(/([a-z])([A-Z])/g, '$1 $2')
+    .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2');
+
+  if (/extra[\s_-]?light|ultra[\s_-]?light|w?200(?:\b|_)/i.test(normalized)) return 200;
+  if (/\bthin\b|hairline|w?100(?:\b|_)/i.test(normalized)) return 100;
+  if (/\blight\b|[-_,]lt(?:\d|$|[\s_-])|w?300(?:\b|_)/i.test(normalized)) return 300;
+  if (/extra[\s_-]?bold|ultra[\s_-]?bold|w?800(?:\b|_)/i.test(normalized)) return 800;
+  if (/\bblack\b|\bheavy\b|w?900(?:\b|_)/i.test(normalized)) return 900;
+  if (/semi[\s_-]?bold|demi[\s_-]?bold|\bdemi\b|[-_,]sb(?:\d|$|[\s_-])|w?600(?:\b|_)/i.test(normalized)) {
+    return 600;
+  }
+  if (/\bmedium\b|[-_,]md(?:\d|$|[\s_-])|w?500(?:\b|_)/i.test(normalized)) return 500;
+  if (
+    /bold|\bboldmt\b|cmbx|[-_,]b(?:\d|$|[\s_-])|[-_,]bd(?:\d|$|[\s_-])|[-_,]bi(?:\d|$|[\s_-])|w?700(?:\b|_)/i.test(
+      normalized
+    )
+  ) {
+    return 700;
+  }
+  if (
+    /\bregular\b|\bnormal\b|\bbook\b|\broman\b|[-_,]r(?:\d|$|[\s_-])|[-_,]rg(?:\d|$|[\s_-])|w?400(?:\b|_)/i.test(
+      normalized
+    )
+  ) {
+    return 400;
+  }
+  return null;
+}
+
+export function formatWeightLabel(weight: number, italic: boolean): string {
+  const wLabel =
+    weight <= 150
+      ? 'Thin'
+      : weight <= 250
+        ? 'ExtraLight'
+        : weight <= 350
+          ? 'Light'
+          : weight <= 450
+            ? ''
+            : weight <= 550
+              ? 'Medium'
+              : weight <= 650
+                ? 'SemiBold'
+                : weight <= 750
+                  ? 'Bold'
+                  : weight <= 850
+                    ? 'ExtraBold'
+                    : 'Black';
+  const parts = [wLabel, italic ? 'Italic' : ''].filter(Boolean);
+  return parts.join(' ');
+}
+
+function isObfuscatedName(name: string): boolean {
+  return /^(?:cidfont|tt\d+|f\d+|g_d\d+_f\d+|font\d+|c\d+_\d+|t\d+|subset|unknown|unnamed)$/i.test(
+    name.trim()
+  );
+}
+
 /**
  * Inspect all available metadata for a PDF font reference on a rendered page.
  */
@@ -299,7 +402,7 @@ export function inspectPdfJsFont(
   fontName: string,
   styleFontFamily?: string
 ): InspectedFontStyle {
-  const fontObj = getPdfJsFontObj(page, fontName);
+  const { fontObj, isFromCommonObjs } = getPdfJsFontObj(page, fontName);
   const ot = fontObj?.data ? parseOpenTypeMeta(fontObj.data) : null;
 
   const nameParts: string[] = [fontName];
@@ -313,26 +416,36 @@ export function inspectPdfJsFont(
   const combinedNames = nameParts.join(' ');
   const fallback = `${fontObj?.fallbackName || ''} ${styleFontFamily || ''}`;
 
-  // Bold detection from explicit signals
+  // Exact numeric weight (100..900) preserving Light(300), Medium(500), SemiBold(600), Bold(700), etc.
   const cssWeightNum = parseInt(
     fontObj?.cssFontInfo?.fontWeight || fontObj?.systemFontInfo?.style?.weight || '',
     10
   );
-  const nameSaysBold =
-    /bold|black|heavy|semibold|semi[\s_-]?bold|demi[\s_-]?bold|\bdemi\b|extrabold|extra[\s_-]?bold|ultrabold|medium|\bboldmt\b|cmbx|[-_,]b(?:\d|$|[\s_-])|[-_,]bd(?:\d|$|[\s_-])|w?700|w?800|w?600/i.test(
-      combinedNames
-    );
-  const nameSaysRegular =
-    /\bregular\b|\bnormal\b|\bbook\b|\blight\b|\bthin\b|[-_,]r(?:\d|$|[\s_-])/i.test(
-      combinedNames
-    ) && !nameSaysBold;
+  const nameWeight = detectWeightFromName(combinedNames);
 
-  const isBoldExplicit =
-    fontObj?.bold === true ||
-    fontObj?.black === true ||
-    ot?.bold === true ||
-    (!isNaN(cssWeightNum) && cssWeightNum >= 600) ||
-    nameSaysBold;
+  let exactWeight = 400;
+  let weightExplicit = false;
+
+  if (nameWeight !== null) {
+    exactWeight = nameWeight;
+    weightExplicit = true;
+  } else if (ot?.weightClass !== null && ot?.weightClass !== undefined && ot.weightClass !== 400) {
+    exactWeight = ot.weightClass;
+    weightExplicit = true;
+  } else if (!isNaN(cssWeightNum) && cssWeightNum >= 100 && cssWeightNum <= 950) {
+    exactWeight = Math.min(900, Math.max(100, Math.round(cssWeightNum / 100) * 100));
+    weightExplicit = exactWeight !== 400;
+  } else if (fontObj?.black === true) {
+    exactWeight = 900;
+    weightExplicit = true;
+  } else if (fontObj?.bold === true || ot?.bold === true) {
+    exactWeight = 700;
+    weightExplicit = true;
+  } else if (ot?.weightClass === 400) {
+    exactWeight = 400;
+  }
+
+  const isBoldExplicit = exactWeight >= 600;
 
   // Italic detection from explicit signals
   const italicAngle = parseFloat(fontObj?.cssFontInfo?.italicAngle || '0');
@@ -349,13 +462,42 @@ export function inspectPdfJsFont(
 
   const { family, confidence } = classifyFamilyFromName(combinedNames, fallback, ot);
 
+  // Pick cleanest human-readable base family name
+  const nameCandidates = [
+    fontObj?.name,
+    ot?.names?.[0],
+    fontObj?.cssFontInfo?.fontFamily,
+    fontObj?.systemFontInfo?.baseFontName,
+  ].filter((v): v is string => Boolean(v && v.trim().length > 0));
+
+  let baseFamilyName = '';
+  for (const cand of nameCandidates) {
+    const cleaned = extractBaseFamilyName(cand);
+    if (cleaned.length >= 2 && !isObfuscatedName(cleaned)) {
+      baseFamilyName = cleaned;
+      break;
+    }
+  }
+
+  const weightTag = formatWeightLabel(exactWeight, italic);
+  const displayName = baseFamilyName
+    ? weightTag
+      ? `${baseFamilyName} ${weightTag}`
+      : baseFamilyName
+    : '';
+
   return {
     family,
     familyConfidence: confidence,
     bold: isBoldExplicit,
-    boldCertainty: isBoldExplicit || nameSaysRegular ? 'explicit' : 'unknown',
+    exactWeight,
+    boldCertainty: weightExplicit ? 'explicit' : 'unknown',
     italic,
     rawName: combinedNames,
+    baseFamilyName,
+    displayName,
+    fontObj,
+    isFromCommonObjs,
   };
 }
 

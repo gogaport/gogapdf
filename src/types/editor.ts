@@ -4,6 +4,21 @@ export type FontFamily = 'arial' | 'times' | 'modern' | 'georgia' | 'mono';
 export type CoverMode = 'auto-solid' | 'inpaint' | 'custom' | 'transparent';
 export type ToolType = 'select' | 'text' | 'whiteout' | 'image' | 'signature';
 
+export interface DocumentFontInfo {
+  id: string;
+  pdfFontName: string;
+  displayName: string;
+  baseFamilyName: string;
+  cssFamily: string;
+  weight: number;
+  italic: boolean;
+  fallbackFamily: FontFamily;
+  webFontSlug: string | null;
+  hasEmbeddedData: boolean;
+  canEmbedInPdf: boolean;
+  glyphCount: number;
+}
+
 export interface TextBlock {
   id: string;
   pageIndex: number;
@@ -18,6 +33,9 @@ export interface TextBlock {
   origText: string;
   origFontSize: number;
   origFontFamily: FontFamily;
+  origDocFontId?: string;
+  origFontWeight: number;
+  origWebFontSlug?: string | null;
   origBold: boolean;
   origItalic: boolean;
   origColor: string;
@@ -33,6 +51,9 @@ export interface TextBlock {
   height: number;
   fontSize: number;
   fontFamily: FontFamily;
+  docFontId?: string;
+  fontWeight: number;
+  webFontSlug?: string | null;
   bold: boolean;
   italic: boolean;
   color: string;
@@ -55,6 +76,9 @@ export interface FreeTextItem {
   text: string;
   fontSize: number;
   fontFamily: FontFamily;
+  docFontId?: string;
+  fontWeight?: number;
+  webFontSlug?: string | null;
   bold: boolean;
   italic: boolean;
   color: string;

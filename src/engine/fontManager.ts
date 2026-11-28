@@ -1,4 +1,5 @@
 import type { FontFamily } from '../types/editor';
+import { buildCssFontStack, getDocumentFont } from './documentFontRegistry';
 
 export type FontKey =
   | 'arial-regular'
@@ -50,7 +51,12 @@ const FONT_URLS: Record<FontKey, string> = {
 };
 
 const fontCache = new Map<FontKey, ArrayBuffer>();
+const baselineCache = new Map<string, number>();
 let measureCanvas: HTMLCanvasElement | null = null;
+
+export function clearFontMetricsCache() {
+  baselineCache.clear();
+}
 
 export function resolveFontKey(
   family: FontFamily,
@@ -83,7 +89,29 @@ export function getCssFontFamily(family: FontFamily): string {
   }
 }
 
-export function getFontAscentRatio(family: FontFamily): number {
+/**
+ * Resolve the complete CSS `font-family` stack for any block or overlay:
+ * Embedded PDF font (1:1 outlines) -> Matched Fontsource companion (exact weight) -> Bundled TTF.
+ */
+export function getResolvedCssFontFamily(
+  family: FontFamily,
+  docFontId?: string,
+  webFontSlug?: string | null,
+  weight = 400,
+  italic = false
+): string {
+  const baseCss = getCssFontFamily(family);
+  if (!docFontId && !webFontSlug) return baseCss;
+  return buildCssFontStack(docFontId, webFontSlug, baseCss, weight, italic);
+}
+
+export function getFontAscentRatio(family: FontFamily, docFontId?: string): number {
+  if (docFontId) {
+    const docFont = getDocumentFont(docFontId);
+    if (docFont?.hasEmbeddedData && docFont.ascentRatio > 0.5 && docFont.ascentRatio < 1.35) {
+      return docFont.ascentRatio;
+    }
+  }
   switch (family) {
     case 'arial':
       return 0.905;
@@ -96,6 +124,59 @@ export function getFontAscentRatio(family: FontFamily): number {
     default:
       return 0.91;
   }
+}
+
+/**
+ * Measure the exact distance (as a ratio of `fontSize`) from the top of a CSS
+ * line box (`line-height: lineHeight`) down to the text baseline using the browser's
+ * real `fontBoundingBoxAscent` & `fontBoundingBoxDescent` metrics.
+ * Guarantees zero vertical jump when clicking PDF text to edit inline.
+ */
+export function getExactBaselineOffsetRatio(
+  cssFontFamily: string,
+  weight: number,
+  italic: boolean,
+  lineHeight: number,
+  fallbackAscentRatio: number,
+  fallbackDescentRatio = 0.22
+): number {
+  const cacheKey = `${cssFontFamily}|${weight}|${italic ? 1 : 0}|${lineHeight}`;
+  const cached = baselineCache.get(cacheKey);
+  if (cached !== undefined) return cached;
+
+  let ratio =
+    fallbackAscentRatio + (lineHeight - (fallbackAscentRatio + fallbackDescentRatio)) / 2;
+
+  if (typeof document !== 'undefined') {
+    try {
+      if (!measureCanvas) {
+        measureCanvas = document.createElement('canvas');
+      }
+      const ctx = measureCanvas.getContext('2d');
+      if (ctx) {
+        const testSize = 100;
+        ctx.font = `${italic ? 'italic' : 'normal'} ${weight} ${testSize}px ${cssFontFamily}`;
+        const m = ctx.measureText('Hxg0');
+        if (
+          typeof m.fontBoundingBoxAscent === 'number' &&
+          typeof m.fontBoundingBoxDescent === 'number' &&
+          m.fontBoundingBoxAscent > 20 &&
+          m.fontBoundingBoxAscent < 150 &&
+          m.fontBoundingBoxDescent >= 0 &&
+          m.fontBoundingBoxDescent < 90
+        ) {
+          const asc = m.fontBoundingBoxAscent / testSize;
+          const desc = m.fontBoundingBoxDescent / testSize;
+          ratio = asc + (lineHeight - (asc + desc)) / 2;
+        }
+      }
+    } catch {
+      // keep formula fallback
+    }
+  }
+
+  baselineCache.set(cacheKey, ratio);
+  return ratio;
 }
 
 export async function loadFontBytes(key: FontKey): Promise<ArrayBuffer> {
@@ -131,6 +212,26 @@ export async function ensureBrowserFontLoaded(
 }
 
 /**
+ * Measure the natural width (in unscaled pt/px) of text in a full CSS font stack & numeric weight.
+ */
+export function measureTextWidthWithCss(
+  text: string,
+  cssFontFamily: string,
+  fontSize: number,
+  weight: number,
+  italic: boolean
+): number {
+  if (typeof document === 'undefined' || !text) return 0;
+  if (!measureCanvas) {
+    measureCanvas = document.createElement('canvas');
+  }
+  const ctx = measureCanvas.getContext('2d');
+  if (!ctx) return 0;
+  ctx.font = `${italic ? 'italic' : 'normal'} ${weight} ${fontSize}px ${cssFontFamily}`;
+  return ctx.measureText(text).width;
+}
+
+/**
  * Measure the natural width (in unscaled pt/px) of text in one of our 5 bundled fonts.
  */
 export function measureTextWidthInFont(
@@ -140,20 +241,21 @@ export function measureTextWidthInFont(
   bold: boolean,
   italic: boolean
 ): number {
-  if (typeof document === 'undefined' || !text) return 0;
-  if (!measureCanvas) {
-    measureCanvas = document.createElement('canvas');
-  }
-  const ctx = measureCanvas.getContext('2d');
-  if (!ctx) return 0;
-  ctx.font = `${italic ? 'italic' : 'normal'} ${bold ? 700 : 400} ${fontSize}px ${getCssFontFamily(family)}`;
-  return ctx.measureText(text).width;
+  return measureTextWidthWithCss(
+    text,
+    getCssFontFamily(family),
+    fontSize,
+    bold ? 700 : 400,
+    italic
+  );
 }
 
 /**
  * When a PDF font's family is ambiguous (e.g. obfuscated `CIDFont+F1`),
  * compare rendered string width against our metric-matched candidates
  * and pick the closest family + subtle letter-spacing calibration.
+ * When an embedded document font is active, preserves its exact natural metrics
+ * and only applies tracking if the PDF genuinely used wide/tight letter-spacing.
  */
 export function calibrateFontAndSpacing(
   text: string,
@@ -162,31 +264,51 @@ export function calibrateFontAndSpacing(
   initialFamily: FontFamily,
   familyConfidence: 'exact' | 'category' | 'unknown',
   bold: boolean,
-  italic: boolean
+  italic: boolean,
+  docFontId?: string,
+  webFontSlug?: string | null,
+  fontWeight?: number
 ): { fontFamily: FontFamily; letterSpacing: number } {
   if (!text || text.trim().length < 2 || targetWidth <= 2) {
     return { fontFamily: initialFamily, letterSpacing: 0 };
   }
 
+  const effectiveWeight = fontWeight ?? (bold ? 700 : 400);
+  const docFont = getDocumentFont(docFontId);
+  const hasEmbedded = Boolean(docFont?.hasEmbeddedData);
+
   let bestFamily = initialFamily;
-  let bestMeasured = measureTextWidthInFont(text, initialFamily, fontSize, bold, italic);
+  let bestMeasured: number;
 
-  // If font family was only inferred by generic category or unknown, compare metric fit
-  if (familyConfidence !== 'exact' && initialFamily !== 'mono') {
-    const candidates: FontFamily[] =
-      initialFamily === 'times' || initialFamily === 'georgia'
-        ? ['times', 'georgia']
-        : ['arial', 'modern'];
+  if (hasEmbedded) {
+    const css = getResolvedCssFontFamily(
+      initialFamily,
+      docFontId,
+      webFontSlug,
+      effectiveWeight,
+      italic
+    );
+    bestMeasured = measureTextWidthWithCss(text, css, fontSize, effectiveWeight, italic);
+  } else {
+    bestMeasured = measureTextWidthInFont(text, initialFamily, fontSize, bold, italic);
 
-    let bestErr = Math.abs(bestMeasured - targetWidth);
-    for (const cand of candidates) {
-      const w = measureTextWidthInFont(text, cand, fontSize, bold, italic);
-      if (w <= 0) continue;
-      const err = Math.abs(w - targetWidth);
-      if (err < bestErr) {
-        bestErr = err;
-        bestFamily = cand;
-        bestMeasured = w;
+    // If font family was only inferred by generic category or unknown, compare metric fit
+    if (familyConfidence !== 'exact' && initialFamily !== 'mono') {
+      const candidates: FontFamily[] =
+        initialFamily === 'times' || initialFamily === 'georgia'
+          ? ['times', 'georgia']
+          : ['arial', 'modern'];
+
+      let bestErr = Math.abs(bestMeasured - targetWidth);
+      for (const cand of candidates) {
+        const w = measureTextWidthInFont(text, cand, fontSize, bold, italic);
+        if (w <= 0) continue;
+        const err = Math.abs(w - targetWidth);
+        if (err < bestErr) {
+          bestErr = err;
+          bestFamily = cand;
+          bestMeasured = w;
+        }
       }
     }
   }
@@ -197,8 +319,8 @@ export function calibrateFontAndSpacing(
   const charGaps = Math.max(1, text.length - 1);
   if (bestMeasured > 0 && text.length >= 3) {
     const ratio = targetWidth / bestMeasured;
-    // Only apply tracking adjustment if difference is > 3% and within sane range
-    if (Math.abs(ratio - 1) > 0.03 && ratio > 0.78 && ratio < 1.38) {
+    const minDiff = hasEmbedded ? 0.04 : 0.03;
+    if (Math.abs(ratio - 1) > minDiff && ratio > 0.78 && ratio < 1.38) {
       const rawSpacing = (targetWidth - bestMeasured) / charGaps;
       const maxNeg = -Math.min(0.45, fontSize * 0.035);
       const maxPos = Math.min(2.4, fontSize * 0.18);
@@ -210,3 +332,4 @@ export function calibrateFontAndSpacing(
 
   return { fontFamily: bestFamily, letterSpacing };
 }
+

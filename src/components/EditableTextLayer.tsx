@@ -3,10 +3,13 @@ import { GripHorizontal } from 'lucide-react';
 import type { TextBlock } from '../types/editor';
 import { useEditorStore } from '../store/editorStore';
 import {
-  getCssFontFamily,
+  getExactBaselineOffsetRatio,
   getFontAscentRatio,
-  measureTextWidthInFont,
+  getResolvedCssFontFamily,
+  measureTextWidthWithCss,
 } from '../engine/fontManager';
+import { getDocumentFont } from '../engine/documentFontRegistry';
+import { ensureWebFontLoaded, isWebFontVariantReady } from '../engine/webFontLoader';
 import { getT } from '../i18n/translations';
 
 interface EditableTextLayerProps {
@@ -25,6 +28,7 @@ interface TextBlockItemProps {
   isSelected: boolean;
   isEditing: boolean;
   showTextHints: boolean;
+  fontRevision: number;
 }
 
 const TextBlockItem: React.FC<TextBlockItemProps> = React.memo(
@@ -37,6 +41,7 @@ const TextBlockItem: React.FC<TextBlockItemProps> = React.memo(
     isSelected,
     isEditing,
     showTextHints,
+    fontRevision,
   }) => {
     const locale = useEditorStore((s) => s.locale);
     const setSelection = useEditorStore((s) => s.setSelection);
@@ -54,6 +59,10 @@ const TextBlockItem: React.FC<TextBlockItemProps> = React.memo(
       origBlockY: number;
     } | null>(null);
 
+    const effectiveWeight = block.fontWeight || (block.bold ? 700 : 400);
+    const docFont = getDocumentFont(block.docFontId);
+    const effectiveWebSlug = block.webFontSlug ?? docFont?.webFontSlug;
+
     useEffect(() => {
       if (isEditing && textareaRef.current) {
         historyCommittedRef.current = false;
@@ -66,6 +75,18 @@ const TextBlockItem: React.FC<TextBlockItemProps> = React.memo(
       }
     }, [isEditing]);
 
+    useEffect(() => {
+      if (isEditing && effectiveWebSlug) {
+        void ensureWebFontLoaded(
+          effectiveWebSlug,
+          effectiveWeight,
+          block.italic,
+          block.text
+        );
+      }
+      // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [isEditing, effectiveWebSlug, effectiveWeight, block.italic]);
+
     const showCover = block.isModified || block.isDeleted || isEditing;
 
     // Cover rect matches pdfExporter.ts padding (1.6pt horizontal, 1.4pt vertical)
@@ -76,15 +97,35 @@ const TextBlockItem: React.FC<TextBlockItemProps> = React.memo(
     const covWidth = (block.origWidth + padX * 2) * scale;
     const covHeight = (block.origHeight + padY * 2) * scale;
 
-    // Exact baseline alignment matching the chosen font's true ascent + half-leading (0.12)
+    // Resolve full CSS stack: Embedded PDF font -> Exact Fontsource companion -> Bundled TTF
+    const resolvedCssFont = getResolvedCssFontFamily(
+      block.fontFamily,
+      block.docFontId,
+      block.webFontSlug,
+      effectiveWeight,
+      block.italic
+    );
+
+    // Sub-pixel exact baseline alignment matching browser's real fontBoundingBox metrics
+    // (fontRevision is read so cache refreshes right after async web font loads)
+    void fontRevision;
     const deltaY = block.y - block.origY;
     const sizeDelta = (block.fontSize - block.origFontSize) * 0.82;
     const baselineY = block.origBaselineY + deltaY + sizeDelta;
-    const ascentRatio = getFontAscentRatio(block.fontFamily);
-    const textTopPx = (baselineY - block.fontSize * (ascentRatio + 0.11)) * scale;
+    const ascentRatio = getFontAscentRatio(block.fontFamily, block.docFontId);
+    const descentRatio = docFont?.hasEmbeddedData ? docFont.descentRatio : 0.22;
+    const baselineOffsetRatio = getExactBaselineOffsetRatio(
+      resolvedCssFont,
+      effectiveWeight,
+      block.italic,
+      1.24,
+      ascentRatio,
+      descentRatio
+    );
+    const textTopPx = (baselineY - block.fontSize * baselineOffsetRatio) * scale;
     const textLeftPx = block.x * scale;
 
-    // Measure actual width using the real font metrics so edited boxes fit tightly
+    // Measure actual width using the real resolved font metrics so edited boxes fit tightly
     // and never overlap neighboring text blocks on the same line
     const maxAvailWidthPx = Math.max(
       block.origWidth * scale,
@@ -94,11 +135,11 @@ const TextBlockItem: React.FC<TextBlockItemProps> = React.memo(
     let maxMeasuredPt = 0;
     for (const line of lines) {
       const measured =
-        measureTextWidthInFont(
+        measureTextWidthWithCss(
           line,
-          block.fontFamily,
+          resolvedCssFont,
           block.fontSize,
-          block.bold,
+          effectiveWeight,
           block.italic
         ) + Math.max(0, line.length - 1) * block.letterSpacing;
       if (measured > maxMeasuredPt) maxMeasuredPt = measured;
@@ -112,16 +153,29 @@ const TextBlockItem: React.FC<TextBlockItemProps> = React.memo(
       )
     );
     const lineHeightPx = block.fontSize * scale * 1.24;
+    const descenderPad = Math.ceil(block.fontSize * scale * 0.22);
     const textHeightPx = Math.max(
       block.origHeight * scale,
-      lines.length * lineHeightPx + 2
+      lines.length * lineHeightPx + descenderPad
     );
 
+    // Prevent browser synthetic faux-bolding on embedded PDF outlines or exact-weight web fonts
+    const hasNativeWeight =
+      Boolean(docFont?.hasEmbeddedData) ||
+      isWebFontVariantReady(effectiveWebSlug, effectiveWeight, block.italic);
+    const needsSyntheticItalic =
+      Boolean(docFont?.hasEmbeddedData) && block.italic && !docFont?.italic;
+
     const fontStyle: React.CSSProperties = {
-      fontFamily: getCssFontFamily(block.fontFamily),
+      fontFamily: resolvedCssFont,
       fontSize: `${block.fontSize * scale}px`,
-      fontWeight: block.bold ? 700 : 400,
+      fontWeight: effectiveWeight,
       fontStyle: block.italic ? 'italic' : 'normal',
+      fontSynthesis: hasNativeWeight
+        ? needsSyntheticItalic
+          ? 'style'
+          : 'none'
+        : undefined,
       letterSpacing:
         Math.abs(block.letterSpacing) >= 0.05
           ? `${block.letterSpacing * scale}px`
@@ -260,12 +314,28 @@ const TextBlockItem: React.FC<TextBlockItemProps> = React.memo(
                 ref={textareaRef}
                 value={block.text}
                 spellCheck={false}
+                autoComplete="off"
+                autoCorrect="off"
+                autoCapitalize="off"
+                data-gramm="false"
+                data-gramm_editor="false"
+                data-enable-grammarly="false"
+                data-lt-active="false"
                 onChange={(e) => {
+                  const nextText = e.target.value;
                   if (!historyCommittedRef.current) {
                     commitHistory();
                     historyCommittedRef.current = true;
                   }
-                  updateTextBlock(pageIndex, block.id, { text: e.target.value });
+                  if (effectiveWebSlug) {
+                    void ensureWebFontLoaded(
+                      effectiveWebSlug,
+                      effectiveWeight,
+                      block.italic,
+                      nextText
+                    );
+                  }
+                  updateTextBlock(pageIndex, block.id, { text: nextText });
                 }}
                 onKeyDown={(e) => {
                   if (e.key === 'Escape') {
@@ -315,6 +385,7 @@ export const EditableTextLayer: React.FC<EditableTextLayerProps> = ({
   const selection = useEditorStore((s) => s.selection);
   const editingId = useEditorStore((s) => s.editingId);
   const showTextHints = useEditorStore((s) => s.showTextHints);
+  const fontRevision = useEditorStore((s) => s.fontRevision);
 
   const isSelectTool = tool === 'select';
 
@@ -335,8 +406,10 @@ export const EditableTextLayer: React.FC<EditableTextLayerProps> = ({
           }
           isEditing={editingId === block.id}
           showTextHints={showTextHints}
+          fontRevision={fontRevision}
         />
       ))}
     </div>
   );
 };
+

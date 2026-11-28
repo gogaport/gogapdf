@@ -1,7 +1,9 @@
 import React, { useEffect, useRef } from 'react';
 import type { OverlayItem } from '../types/editor';
 import { useEditorStore } from '../store/editorStore';
-import { getCssFontFamily } from '../engine/fontManager';
+import { getResolvedCssFontFamily } from '../engine/fontManager';
+import { getDocumentFont } from '../engine/documentFontRegistry';
+import { ensureWebFontLoaded, isWebFontVariantReady } from '../engine/webFontLoader';
 import { getT } from '../i18n/translations';
 
 interface OverlayObjectsProps {
@@ -37,12 +39,14 @@ const OverlayItemView: React.FC<OverlayItemViewProps> = React.memo(
     interactive,
   }) => {
     const locale = useEditorStore((s) => s.locale);
+    const fontRevision = useEditorStore((s) => s.fontRevision);
     const setSelection = useEditorStore((s) => s.setSelection);
     const setEditingId = useEditorStore((s) => s.setEditingId);
     const commitHistory = useEditorStore((s) => s.commitHistory);
     const updateOverlay = useEditorStore((s) => s.updateOverlay);
     const deleteOverlay = useEditorStore((s) => s.deleteOverlay);
     const t = getT(locale);
+    void fontRevision;
 
     const textareaRef = useRef<HTMLTextAreaElement>(null);
     const wasEditingRef = useRef(false);
@@ -246,75 +250,105 @@ const OverlayItemView: React.FC<OverlayItemViewProps> = React.memo(
           />
         )}
 
-        {item.kind === 'text' && (
-          <div
-            className="w-full h-full overflow-hidden"
-            style={{
-              backgroundColor: item.bgColor ?? 'transparent',
-              padding: `${2 * scale}px`,
-            }}
-          >
-            {isEditing ? (
-              <textarea
-                ref={textareaRef}
-                value={item.text}
-                placeholder={t.newTextPlaceholder}
-                spellCheck={false}
-                onChange={(e) => {
-                  const val = e.target.value;
-                  const linesCount = val.split('\n').length;
-                  const minH = Math.max(
-                    item.height,
-                    linesCount * item.fontSize * 1.24 + 8
-                  );
-                  updateOverlay(pageIndex, item.id, {
-                    text: val,
-                    height: minH,
-                  });
-                }}
-                onKeyDown={(e) => {
-                  if (e.key === 'Escape') {
-                    e.stopPropagation();
-                    setEditingId(null);
-                  }
-                }}
-                style={{
-                  fontFamily: getCssFontFamily(item.fontFamily),
-                  fontSize: `${item.fontSize * scale}px`,
-                  fontWeight: item.bold ? 700 : 400,
-                  fontStyle: item.italic ? 'italic' : 'normal',
-                  lineHeight: 1.24,
-                  color: item.color,
-                  width: '100%',
-                  height: '100%',
-                  border: 'none',
-                  outline: 'none',
-                  resize: 'none',
-                  background: 'transparent',
-                  margin: 0,
-                  padding: 0,
-                }}
-              />
-            ) : (
-              <div
-                style={{
-                  fontFamily: getCssFontFamily(item.fontFamily),
-                  fontSize: `${item.fontSize * scale}px`,
-                  fontWeight: item.bold ? 700 : 400,
-                  fontStyle: item.italic ? 'italic' : 'normal',
-                  lineHeight: 1.24,
-                  color: item.color,
-                  whiteSpace: 'pre-wrap',
-                  wordBreak: 'break-word',
-                }}
-              >
-                {item.text || (
-                  <span className="opacity-40">{t.newTextPlaceholder}</span>
-                )}
-              </div>
-            )}
-          </div>
-        )}
+        {item.kind === 'text' && (() => {
+          const effectiveWeight = item.fontWeight || (item.bold ? 700 : 400);
+          const docFont = getDocumentFont(item.docFontId);
+          const effectiveWebSlug = item.webFontSlug ?? docFont?.webFontSlug;
+          const resolvedCss = getResolvedCssFontFamily(
+            item.fontFamily,
+            item.docFontId,
+            item.webFontSlug,
+            effectiveWeight,
+            item.italic
+          );
+          const hasNativeWeight =
+            Boolean(docFont?.hasEmbeddedData) ||
+            isWebFontVariantReady(effectiveWebSlug, effectiveWeight, item.italic);
+          const textCss: React.CSSProperties = {
+            fontFamily: resolvedCss,
+            fontSize: `${item.fontSize * scale}px`,
+            fontWeight: effectiveWeight,
+            fontStyle: item.italic ? 'italic' : 'normal',
+            fontSynthesis: hasNativeWeight ? 'none' : undefined,
+            lineHeight: 1.24,
+            color: item.color,
+          };
+
+          return (
+            <div
+              className="w-full h-full overflow-hidden"
+              style={{
+                backgroundColor: item.bgColor ?? 'transparent',
+                padding: `${2 * scale}px`,
+              }}
+            >
+              {isEditing ? (
+                <textarea
+                  ref={textareaRef}
+                  value={item.text}
+                  placeholder={t.newTextPlaceholder}
+                  spellCheck={false}
+                  autoComplete="off"
+                  autoCorrect="off"
+                  autoCapitalize="off"
+                  data-gramm="false"
+                  data-gramm_editor="false"
+                  data-enable-grammarly="false"
+                  data-lt-active="false"
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    if (effectiveWebSlug) {
+                      void ensureWebFontLoaded(
+                        effectiveWebSlug,
+                        effectiveWeight,
+                        item.italic,
+                        val
+                      );
+                    }
+                    const linesCount = val.split('\n').length;
+                    const minH = Math.max(
+                      item.height,
+                      linesCount * item.fontSize * 1.24 + 8
+                    );
+                    updateOverlay(pageIndex, item.id, {
+                      text: val,
+                      height: minH,
+                    });
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Escape') {
+                      e.stopPropagation();
+                      setEditingId(null);
+                    }
+                  }}
+                  style={{
+                    ...textCss,
+                    width: '100%',
+                    height: '100%',
+                    border: 'none',
+                    outline: 'none',
+                    resize: 'none',
+                    background: 'transparent',
+                    margin: 0,
+                    padding: 0,
+                  }}
+                />
+              ) : (
+                <div
+                  style={{
+                    ...textCss,
+                    whiteSpace: 'pre-wrap',
+                    wordBreak: 'break-word',
+                  }}
+                >
+                  {item.text || (
+                    <span className="opacity-40">{t.newTextPlaceholder}</span>
+                  )}
+                </div>
+              )}
+            </div>
+          );
+        })()}
 
         {/* Corner resize handles when selected */}
         {isSelected &&

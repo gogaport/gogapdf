@@ -11,6 +11,15 @@ import type { FontFamily, OverlayItem, TextBlock } from '../types/editor';
 import type { PDFDocumentProxy } from './pdfLoader';
 import { renderPageToOffscreenCanvas } from './pdfLoader';
 import { FontKey, loadFontBytes, resolveFontKey } from './fontManager';
+import {
+  getDocumentFont,
+  getSiblingDocumentFonts,
+  type DocumentFontEntry,
+} from './documentFontRegistry';
+import {
+  ensureWebFontLoaded,
+  getLoadedWebFontSubsets,
+} from './webFontLoader';
 import { hexToRgb } from './backgroundPatch';
 
 function toPdfColor(hex: string) {
@@ -64,17 +73,77 @@ async function dataUrlToBytes(dataUrl: string): Promise<Uint8Array> {
   return bytes;
 }
 
+interface LoadedFontEntry {
+  font: PDFFont;
+  charset: Set<number>;
+}
+
+function pickFontEntryForChar(
+  ch: string,
+  fontChain: LoadedFontEntry[]
+): LoadedFontEntry {
+  const cp = ch.codePointAt(0);
+  if (cp !== undefined) {
+    for (const entry of fontChain) {
+      if (entry.charset.has(cp)) return entry;
+    }
+  }
+  return fontChain[fontChain.length - 1];
+}
+
+function measureWidthInChain(
+  text: string,
+  fontChain: LoadedFontEntry[],
+  fontSize: number
+): number {
+  if (!text) return 0;
+  const primary = fontChain[0];
+  let allPrimary = true;
+  if (fontChain.length > 1) {
+    for (const ch of text) {
+      const cp = ch.codePointAt(0);
+      if (cp !== undefined && !primary.charset.has(cp)) {
+        allPrimary = false;
+        break;
+      }
+    }
+  }
+  if (allPrimary) {
+    return primary.font.widthOfTextAtSize(text, fontSize);
+  }
+
+  let total = 0;
+  let segText = '';
+  let segEntry: LoadedFontEntry | null = null;
+  for (const ch of text) {
+    const entry = pickFontEntryForChar(ch, fontChain);
+    if (segEntry === entry) {
+      segText += ch;
+    } else {
+      if (segEntry && segText) {
+        total += segEntry.font.widthOfTextAtSize(segText, fontSize);
+      }
+      segEntry = entry;
+      segText = ch;
+    }
+  }
+  if (segEntry && segText) {
+    total += segEntry.font.widthOfTextAtSize(segText, fontSize);
+  }
+  return total;
+}
+
 /**
  * Word-wrap a paragraph to match CSS `white-space: pre-wrap; word-break: break-word`
  * for FreeText overlay boxes so screen preview and exported PDF match 1:1.
  */
 function wrapTextLines(
   text: string,
-  font: PDFFont,
+  fontChain: LoadedFontEntry[],
   fontSize: number,
   maxWidth?: number
 ): string[] {
-  const rawParagraphs = text.split('\n');
+  const rawParagraphs = text.replace(/\r/g, '').split('\n');
   if (!maxWidth || maxWidth <= 10) return rawParagraphs;
 
   const result: string[] = [];
@@ -88,7 +157,7 @@ function wrapTextLines(
 
     for (const token of words) {
       const candidate = current + token;
-      if (font.widthOfTextAtSize(candidate, fontSize) <= maxWidth) {
+      if (measureWidthInChain(candidate, fontChain, fontSize) <= maxWidth) {
         current = candidate;
       } else {
         if (current.trim().length > 0) {
@@ -98,7 +167,10 @@ function wrapTextLines(
           // Single token wider than box -> break by characters
           let chunk = '';
           for (const ch of token) {
-            if (chunk && font.widthOfTextAtSize(chunk + ch, fontSize) > maxWidth) {
+            if (
+              chunk &&
+              measureWidthInChain(chunk + ch, fontChain, fontSize) > maxWidth
+            ) {
               result.push(chunk);
               chunk = ch;
             } else {
@@ -114,17 +186,13 @@ function wrapTextLines(
   return result;
 }
 
-interface LoadedFontEntry {
-  font: PDFFont;
-  charset: Set<number>;
-}
-
 /**
- * Draw a single line of text, transparently substituting a matching-weight Noto
- * fallback glyph for any Unicode symbol missing from the primary font (such as ₽ or ₸
- * in Liberation fonts) so exported PDFs never contain tofu boxes.
+ * Draw a single line of text across a prioritized font fallback chain:
+ *   1) Original PDF embedded font (1:1 identical glyphs for all characters in the document)
+ *   2) Exact matched Fontsource web font at exact numeric weight (for newly typed chars)
+ *   3) Bundled local TTF + Noto currency fallback (₽, ₸, etc.)
  */
-function drawLineWithGlyphFallback(
+function drawLineWithFontChain(
   page: PDFPage,
   cropBox: { x: number; y: number; width: number; height: number },
   rotation: number,
@@ -132,25 +200,26 @@ function drawLineWithGlyphFallback(
   vx: number,
   baselineY: number,
   fontSize: number,
-  primary: LoadedFontEntry,
-  fallback: LoadedFontEntry | null,
+  fontChain: LoadedFontEntry[],
   color: ReturnType<typeof rgb>,
   rotAngle: ReturnType<typeof degrees>,
   letterSpacing: number
 ) {
-  // Fast path: every code point exists in the primary font
-  let needsFallback = false;
-  if (fallback) {
+  const primary = fontChain[0];
+
+  // Fast path: every code point exists in the primary (usually embedded document) font
+  let allInPrimary = true;
+  if (fontChain.length > 1) {
     for (const ch of line) {
       const cp = ch.codePointAt(0);
-      if (cp !== undefined && !primary.charset.has(cp) && fallback.charset.has(cp)) {
-        needsFallback = true;
+      if (cp !== undefined && !primary.charset.has(cp)) {
+        allInPrimary = false;
         break;
       }
     }
   }
 
-  if (!needsFallback || !fallback) {
+  if (allInPrimary) {
     const pt = viewportPointToPdf(cropBox, rotation, vx, baselineY);
     page.drawText(line, {
       x: pt.x,
@@ -166,10 +235,7 @@ function drawLineWithGlyphFallback(
   // Split line into minimal contiguous runs per font
   const segments: Array<{ text: string; entry: LoadedFontEntry }> = [];
   for (const ch of line) {
-    const cp = ch.codePointAt(0);
-    const useFallback =
-      cp !== undefined && !primary.charset.has(cp) && fallback.charset.has(cp);
-    const entry = useFallback ? fallback : primary;
+    const entry = pickFontEntryForChar(ch, fontChain);
     const prev = segments[segments.length - 1];
     if (prev && prev.entry === entry) {
       prev.text += ch;
@@ -196,7 +262,7 @@ function drawLineWithGlyphFallback(
 
 /**
  * Draw multi-line text at exact unscaled viewport coordinates (vx, firstBaselineY)
- * respecting CropBox, rotation, optional word-wrapping, glyph fallback, and letterSpacing.
+ * respecting CropBox, rotation, optional word-wrapping, font fallback chain, and letterSpacing.
  */
 function drawMultilineText(
   page: PDFPage,
@@ -206,13 +272,12 @@ function drawMultilineText(
   vx: number,
   firstBaselineY: number,
   fontSize: number,
-  primary: LoadedFontEntry,
-  fallback: LoadedFontEntry | null,
+  fontChain: LoadedFontEntry[],
   colorHex: string,
   letterSpacing = 0,
   maxWidth?: number
 ) {
-  const lines = wrapTextLines(text, primary.font, fontSize, maxWidth);
+  const lines = wrapTextLines(text, fontChain, fontSize, maxWidth);
   const lineHeight = fontSize * 1.24;
   const color = toPdfColor(colorHex);
   const rotAngle = degrees(((rotation % 360) + 360) % 360);
@@ -225,7 +290,7 @@ function drawMultilineText(
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
     if (!line) continue;
-    drawLineWithGlyphFallback(
+    drawLineWithFontChain(
       page,
       cropBox,
       rotation,
@@ -233,8 +298,7 @@ function drawMultilineText(
       vx,
       firstBaselineY + i * lineHeight,
       fontSize,
-      primary,
-      fallback,
+      fontChain,
       color,
       rotAngle,
       useTracking ? letterSpacing : 0
@@ -244,6 +308,23 @@ function drawMultilineText(
   if (useTracking) {
     page.pushOperators(setCharacterSpacing(0));
   }
+}
+
+function getUncoveredCodePoints(text: string, chain: LoadedFontEntry[]): Set<number> {
+  const missing = new Set<number>();
+  for (const ch of text) {
+    const cp = ch.codePointAt(0);
+    if (cp === undefined || cp < 32) continue;
+    let covered = false;
+    for (const entry of chain) {
+      if (entry.charset.has(cp)) {
+        covered = true;
+        break;
+      }
+    }
+    if (!covered) missing.add(cp);
+  }
+  return missing;
 }
 
 export interface ExportOptions {
@@ -279,6 +360,8 @@ async function buildRasterizedFallbackDoc(
  * Produce the final edited PDF bytes in memory using pdf-lib + fontkit.
  * Only modified/deleted text blocks and added overlays are written,
  * keeping all untouched PDF vectors, links, and original fonts 100% lossless.
+ * Edited text reuses the document's own embedded font first, falling back per-glyph
+ * to exact-weight Fontsource companions and bundled TTFs for newly typed glyphs.
  */
 export async function exportEditedPdf({
   rawPdfBytes,
@@ -298,14 +381,17 @@ export async function exportEditedPdf({
   }
   pdfDoc.registerFontkit(fontkit);
 
-  const embeddedFonts = new Map<FontKey, LoadedFontEntry>();
-  const getFont = async (
+  const embeddedBundledFonts = new Map<FontKey, LoadedFontEntry>();
+  const embeddedDocFonts = new Map<string, LoadedFontEntry | null>();
+  const embeddedWebFonts = new Map<string, LoadedFontEntry | null>();
+
+  const getBundledFont = async (
     family: FontFamily,
     bold: boolean,
     italic: boolean
   ): Promise<LoadedFontEntry> => {
     const key = resolveFontKey(family, bold, italic);
-    const cached = embeddedFonts.get(key);
+    const cached = embeddedBundledFonts.get(key);
     if (cached) return cached;
     const bytes = await loadFontBytes(key);
     const font = await pdfDoc.embedFont(bytes, { subset: true });
@@ -313,26 +399,160 @@ export async function exportEditedPdf({
       font,
       charset: new Set(font.getCharacterSet()),
     };
-    embeddedFonts.set(key, entry);
+    embeddedBundledFonts.set(key, entry);
     return entry;
   };
 
-  const getFallbackIfNeeded = async (
-    text: string,
-    family: FontFamily,
-    bold: boolean,
-    italic: boolean,
-    primary: LoadedFontEntry
+  const getEmbeddedDocFont = async (
+    docFont: DocumentFontEntry
   ): Promise<LoadedFontEntry | null> => {
-    if (family === 'modern' || family === 'georgia') return null;
-    for (const ch of text) {
-      const cp = ch.codePointAt(0);
-      if (cp !== undefined && cp > 31 && !primary.charset.has(cp)) {
-        const fbFamily: FontFamily = family === 'times' ? 'georgia' : 'modern';
-        return getFont(fbFamily, bold, italic);
+    if (embeddedDocFonts.has(docFont.id)) {
+      return embeddedDocFonts.get(docFont.id) ?? null;
+    }
+    if (!docFont.sfntBytes || !docFont.canEmbedInPdf) {
+      embeddedDocFonts.set(docFont.id, null);
+      return null;
+    }
+    try {
+      const font = await pdfDoc.embedFont(docFont.sfntBytes, { subset: true });
+      const fkSet = new Set(font.getCharacterSet());
+      // Intersect with our clean rebuilt Unicode charset so no stray/unmapped glyph is picked
+      const safeCharset = new Set<number>();
+      for (const cp of docFont.charset) {
+        if (fkSet.has(cp)) safeCharset.add(cp);
+      }
+      if (safeCharset.size === 0) {
+        embeddedDocFonts.set(docFont.id, null);
+        return null;
+      }
+      const entry: LoadedFontEntry = { font, charset: safeCharset };
+      embeddedDocFonts.set(docFont.id, entry);
+      return entry;
+    } catch {
+      embeddedDocFonts.set(docFont.id, null);
+      return null;
+    }
+  };
+
+  const getEmbeddedWebSubset = async (
+    cacheKey: string,
+    bytes: Uint8Array
+  ): Promise<LoadedFontEntry | null> => {
+    if (embeddedWebFonts.has(cacheKey)) {
+      return embeddedWebFonts.get(cacheKey) ?? null;
+    }
+    try {
+      const font = await pdfDoc.embedFont(bytes, { subset: true });
+      const entry: LoadedFontEntry = {
+        font,
+        charset: new Set(font.getCharacterSet()),
+      };
+      embeddedWebFonts.set(cacheKey, entry);
+      return entry;
+    } catch {
+      embeddedWebFonts.set(cacheKey, null);
+      return null;
+    }
+  };
+
+  const buildFontChain = async (params: {
+    text: string;
+    docFontId?: string;
+    webFontSlug?: string | null;
+    fontFamily: FontFamily;
+    fontWeight: number;
+    bold: boolean;
+    italic: boolean;
+  }): Promise<LoadedFontEntry[]> => {
+    const chain: LoadedFontEntry[] = [];
+    const docFont = getDocumentFont(params.docFontId);
+
+    // Tier 1: Exact embedded PDF font (and any multi-page sibling subsets)
+    if (docFont) {
+      const primaryDoc = await getEmbeddedDocFont(docFont);
+      if (primaryDoc) chain.push(primaryDoc);
+
+      if (getUncoveredCodePoints(params.text, chain).size > 0) {
+        for (const sib of getSiblingDocumentFonts(docFont)) {
+          const missing = getUncoveredCodePoints(params.text, chain);
+          if (missing.size === 0) break;
+          let sibHelps = false;
+          for (const cp of missing) {
+            if (sib.charset.has(cp)) {
+              sibHelps = true;
+              break;
+            }
+          }
+          if (sibHelps) {
+            const embSib = await getEmbeddedDocFont(sib);
+            if (embSib) chain.push(embSib);
+          }
+        }
       }
     }
-    return null;
+
+    // Tier 2: Exact matched Fontsource companion TTFs at exact numeric weight (e.g. Inter 500/600)
+    const effectiveSlug = params.webFontSlug ?? docFont?.webFontSlug;
+    if (effectiveSlug && (chain.length === 0 || getUncoveredCodePoints(params.text, chain).size > 0)) {
+      await ensureWebFontLoaded(
+        effectiveSlug,
+        params.fontWeight,
+        params.italic,
+        params.text
+      );
+      const subsets = getLoadedWebFontSubsets(
+        effectiveSlug,
+        params.fontWeight,
+        params.italic
+      );
+      for (const sub of subsets) {
+        const missing = getUncoveredCodePoints(params.text, chain);
+        if (chain.length > 0 && missing.size === 0) break;
+        const wKey = `${effectiveSlug}:${params.fontWeight}:${params.italic ? 'i' : 'n'}:${sub.subset}`;
+        const embWeb = await getEmbeddedWebSubset(wKey, sub.bytes);
+        if (embWeb) {
+          // Only append subset if chain is empty or it actually covers at least one missing char
+          let helps = chain.length === 0;
+          if (!helps) {
+            for (const cp of missing) {
+              if (embWeb.charset.has(cp)) {
+                helps = true;
+                break;
+              }
+            }
+          }
+          if (helps) chain.push(embWeb);
+        }
+      }
+    }
+
+    // Tier 3: Bundled local TTF (always available 100% offline)
+    if (chain.length === 0 || getUncoveredCodePoints(params.text, chain).size > 0) {
+      const bundled = await getBundledFont(
+        params.fontFamily,
+        params.bold,
+        params.italic
+      );
+      chain.push(bundled);
+    }
+
+    // Tier 4: Noto currency/symbol fallback (₽, ₸, etc.) if still missing glyphs
+    if (
+      params.fontFamily !== 'modern' &&
+      params.fontFamily !== 'georgia' &&
+      getUncoveredCodePoints(params.text, chain).size > 0
+    ) {
+      const fbFamily: FontFamily =
+        params.fontFamily === 'times' ? 'georgia' : 'modern';
+      const notoFallback = await getBundledFont(
+        fbFamily,
+        params.bold,
+        params.italic
+      );
+      chain.push(notoFallback);
+    }
+
+    return chain;
   };
 
   const pages = pdfDoc.getPages();
@@ -398,14 +618,15 @@ export async function exportEditedPdf({
       }
 
       if (!block.isDeleted && block.text.length > 0) {
-        const primary = await getFont(block.fontFamily, block.bold, block.italic);
-        const fallback = await getFallbackIfNeeded(
-          block.text,
-          block.fontFamily,
-          block.bold,
-          block.italic,
-          primary
-        );
+        const fontChain = await buildFontChain({
+          text: block.text,
+          docFontId: block.docFontId,
+          webFontSlug: block.webFontSlug,
+          fontFamily: block.fontFamily,
+          fontWeight: block.fontWeight || (block.bold ? 700 : 400),
+          bold: block.bold,
+          italic: block.italic,
+        });
         const deltaY = block.y - block.origY;
         const sizeDelta = (block.fontSize - block.origFontSize) * 0.82;
         const baselineY = block.origBaselineY + deltaY + sizeDelta;
@@ -418,8 +639,7 @@ export async function exportEditedPdf({
           block.x,
           baselineY,
           block.fontSize,
-          primary,
-          fallback,
+          fontChain,
           block.color,
           block.letterSpacing
         );
@@ -480,14 +700,15 @@ export async function exportEditedPdf({
           });
         }
         if (item.text.trim().length > 0) {
-          const primary = await getFont(item.fontFamily, item.bold, item.italic);
-          const fallback = await getFallbackIfNeeded(
-            item.text,
-            item.fontFamily,
-            item.bold,
-            item.italic,
-            primary
-          );
+          const fontChain = await buildFontChain({
+            text: item.text,
+            docFontId: item.docFontId,
+            webFontSlug: item.webFontSlug,
+            fontFamily: item.fontFamily,
+            fontWeight: item.fontWeight || (item.bold ? 700 : 400),
+            bold: item.bold,
+            italic: item.italic,
+          });
           const baselineY = item.y + item.fontSize * 0.92;
           drawMultilineText(
             page,
@@ -497,8 +718,7 @@ export async function exportEditedPdf({
             item.x + 2,
             baselineY,
             item.fontSize,
-            primary,
-            fallback,
+            fontChain,
             item.color,
             0,
             Math.max(20, item.width - 4)
@@ -510,3 +730,4 @@ export async function exportEditedPdf({
 
   return pdfDoc.save();
 }
+
