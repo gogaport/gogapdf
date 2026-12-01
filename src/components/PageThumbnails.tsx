@@ -53,21 +53,29 @@ const ThumbnailItem: React.FC<{
     <button
       type="button"
       onClick={onSelect}
-      className={`group w-full flex flex-col items-center gap-1.5 p-2 rounded-xl transition-all cursor-pointer ${
+      className={`group w-full flex flex-col items-center gap-1.5 p-2 rounded-md transition-colors cursor-pointer ${
         active
-          ? 'bg-blue-50 dark:bg-blue-950/50 ring-1.5 ring-blue-500'
-          : 'hover:bg-zinc-100 dark:hover:bg-zinc-800/70'
+          ? 'bg-neutral-200/75 dark:bg-neutral-800/90'
+          : 'hover:bg-neutral-200/45 dark:hover:bg-neutral-800/50'
       }`}
     >
-      <div className="relative bg-white rounded shadow-xs ring-1 ring-black/8 overflow-hidden w-[112px]">
+      <div
+        className={`relative bg-white rounded-[3px] shadow-2xs overflow-hidden w-[104px] ${
+          active
+            ? 'ring-2 ring-neutral-900 dark:ring-neutral-200'
+            : 'ring-1 ring-black/10 dark:ring-white/10'
+        }`}
+      >
         <canvas ref={canvasRef} className="w-full h-auto block" />
         {hasEdits && (
-          <span className="absolute top-1.5 right-1.5 w-2 h-2 rounded-full bg-blue-600 ring-2 ring-white" />
+          <span className="absolute top-1.5 right-1.5 w-2 h-2 rounded-full bg-[#0969da] ring-2 ring-white" />
         )}
       </div>
       <span
-        className={`text-[11px] font-medium tabular-nums ${
-          active ? 'text-blue-600 dark:text-blue-400' : 'text-zinc-500'
+        className={`text-[11px] font-mono tabular-nums ${
+          active
+            ? 'text-neutral-900 dark:text-neutral-100 font-medium'
+            : 'text-neutral-500 dark:text-neutral-400'
         }`}
       >
         {pageIndex + 1}
@@ -93,7 +101,7 @@ export const PageThumbnails: React.FC<PageThumbnailsProps> = ({ pdfDoc }) => {
   };
 
   return (
-    <aside className="w-40 shrink-0 border-r border-zinc-200/90 dark:border-zinc-800/90 bg-white/80 dark:bg-zinc-950/80 overflow-y-auto p-3 flex flex-col gap-2 select-none">
+    <aside className="w-36 shrink-0 border-r border-neutral-200 dark:border-neutral-800 bg-[#f5f5f3] dark:bg-[#151514] overflow-y-auto p-2.5 flex flex-col gap-1.5 select-none">
       {pages.map((p) => {
         const blocks = textBlocks[p.pageIndex] ?? [];
         const ovs = overlays[p.pageIndex] ?? [];

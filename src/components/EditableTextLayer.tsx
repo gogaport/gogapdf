@@ -281,15 +281,15 @@ const TextBlockItem: React.FC<TextBlockItemProps> = React.memo(
               isSelectTool ? 'cursor-text' : ''
             } ${
               isEditing
-                ? 'ring-1.5 ring-blue-500 shadow-xs'
+                ? 'ring-1.5 ring-[#0969da]'
                 : isSelected
-                  ? 'ring-1.5 ring-blue-500/90'
+                  ? 'ring-1.5 ring-[#0969da]/90'
                   : isSelectTool && showTextHints
                     ? block.source === 'ocr'
-                      ? 'ring-1 ring-amber-500/25 hover:ring-amber-500/80 hover:bg-amber-400/10'
-                      : 'ring-1 ring-blue-500/15 hover:ring-blue-500/70 hover:bg-blue-500/8'
+                      ? 'ring-1 ring-amber-600/25 hover:ring-amber-600/75 hover:bg-amber-500/8'
+                      : 'ring-1 ring-[#0969da]/18 hover:ring-[#0969da]/70 hover:bg-[#0969da]/6'
                     : isSelectTool
-                      ? 'hover:ring-1 hover:ring-blue-500/60 hover:bg-blue-500/8'
+                      ? 'hover:ring-1 hover:ring-[#0969da]/60 hover:bg-[#0969da]/6'
                       : ''
             }`}
           >
@@ -302,7 +302,7 @@ const TextBlockItem: React.FC<TextBlockItemProps> = React.memo(
                 onPointerCancel={handleDragEnd}
                 onClick={(e) => e.stopPropagation()}
                 title={t.dragToMove}
-                className="absolute -top-3.5 left-1/2 -translate-x-1/2 h-3.5 px-1.5 rounded-t bg-blue-600 text-white flex items-center justify-center cursor-grab active:cursor-grabbing shadow-xs"
+                className="absolute -top-3.5 left-1/2 -translate-x-1/2 h-3.5 px-1.5 rounded-t bg-neutral-900 text-white ring-1 ring-white/30 flex items-center justify-center cursor-grab active:cursor-grabbing"
               >
                 <GripHorizontal className="w-3 h-3" />
               </div>
