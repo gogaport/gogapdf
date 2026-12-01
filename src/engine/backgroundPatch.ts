@@ -547,3 +547,226 @@ export function createInpaintPatch(
   outCtx.putImageData(outImg, 0, 0);
   return outCanvas.toDataURL('image/png');
 }
+
+export interface DetectedUnderline {
+  underlined: boolean;
+  /** Distance below baseline in unscaled viewport pt */
+  offset: number;
+  /** Line thickness in unscaled viewport pt */
+  thickness: number;
+}
+
+/**
+ * Detect a text underline directly below a run's baseline on the rendered page canvas.
+ * Works for any rotation angle (0°, ±90°, 180°, etc.) and distinguishes true underlines
+ * from descenders and table borders via ink-color projection and empty-margin continuation checks.
+ */
+export function detectUnderline(
+  canvas: HTMLCanvasElement,
+  renderScale: number,
+  baselineX: number,
+  baselineY: number,
+  width: number,
+  fontSize: number,
+  rotationDeg: number,
+  bgHex: string,
+  textHex: string,
+  ux: number,
+  uy: number,
+  dx: number,
+  dy: number
+): DetectedUnderline {
+  const none: DetectedUnderline = { underlined: false, offset: 0, thickness: 0 };
+  void rotationDeg;
+
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  if (!ctx || canvas.width === 0 || canvas.height === 0) return none;
+  if (width < Math.max(4, fontSize * 0.45) || fontSize < 5) return none;
+
+  const bg = hexToRgb(bgHex);
+  const fg = hexToRgb(textHex);
+  const vx = fg.r - bg.r;
+  const vy = fg.g - bg.g;
+  const vz = fg.b - bg.b;
+  const vLenSq = vx * vx + vy * vy + vz * vz;
+  if (vLenSq < 400) return none;
+
+  const tMin = Math.max(0.3, fontSize * 0.04);
+  const tMax = fontSize * 0.27;
+  const extNear = Math.max(3, fontSize * 0.35);
+  const extFar = Math.max(16, fontSize * 1.8);
+  const bodyTop = -fontSize * 0.65;
+
+  // Compute one axis-aligned canvas ROI covering the run + both extension strips + text body above
+  const sampleCorners = [
+    [baselineX - extFar * ux + bodyTop * dx, baselineY - extFar * uy + bodyTop * dy],
+    [baselineX + (width + extFar) * ux + bodyTop * dx, baselineY + (width + extFar) * uy + bodyTop * dy],
+    [baselineX - extFar * ux + (tMax + 1) * dx, baselineY - extFar * uy + (tMax + 1) * dy],
+    [baselineX + (width + extFar) * ux + (tMax + 1) * dx, baselineY + (width + extFar) * uy + (tMax + 1) * dy],
+  ];
+
+  const cw = canvas.width;
+  const ch = canvas.height;
+  let minPx = cw;
+  let maxPx = 0;
+  let minPy = ch;
+  let maxPy = 0;
+  for (const [cx, cy] of sampleCorners) {
+    const px = Math.round(cx * renderScale);
+    const py = Math.round(cy * renderScale);
+    if (px < minPx) minPx = px;
+    if (px > maxPx) maxPx = px;
+    if (py < minPy) minPy = py;
+    if (py > maxPy) maxPy = py;
+  }
+
+  const rx0 = clamp(minPx - 1, 0, cw - 1);
+  const ry0 = clamp(minPy - 1, 0, ch - 1);
+  const rx1 = clamp(maxPx + 1, rx0 + 1, cw);
+  const ry1 = clamp(maxPy + 1, ry0 + 1, ch);
+  const rw = rx1 - rx0;
+  const rh = ry1 - ry0;
+
+  let data: Uint8ClampedArray;
+  try {
+    data = ctx.getImageData(rx0, ry0, rw, rh).data;
+  } catch {
+    return none;
+  }
+
+  const matchesInk = (worldX: number, worldY: number): boolean => {
+    const px = Math.round(worldX * renderScale);
+    const py = Math.round(worldY * renderScale);
+    if (px < rx0 || px >= rx1 || py < ry0 || py >= ry1) return false;
+    const idx = ((py - ry0) * rw + (px - rx0)) * 4;
+    const dr = data[idx] - bg.r;
+    const dg = data[idx + 1] - bg.g;
+    const db = data[idx + 2] - bg.b;
+    const distBgSq = dr * dr + dg * dg + db * db;
+    if (distBgSq < 360) return false;
+
+    const proj = (dr * vx + dg * vy + db * vz) / vLenSq;
+    if (proj < 0.2) return false;
+    const clamped = clamp(proj, 0, 1.15);
+    const er = dr - clamped * vx;
+    const eg = dg - clamped * vy;
+    const eb = db - clamped * vz;
+    return er * er + eg * eg + eb * eb <= 70 * 70;
+  };
+
+  const margin = Math.min(width * 0.1, 1.2);
+  const span = width - margin * 2;
+  if (span < 2.5) return none;
+  const samples = clamp(Math.round(span * renderScale), 16, 160);
+  const tStep = 1 / renderScale;
+
+  interface RowHit {
+    t: number;
+    coverage: number;
+  }
+  const hits: RowHit[] = [];
+
+  for (let t = tMin; t <= tMax; t += tStep) {
+    let total = 0;
+    const thirds = [0, 0, 0];
+    const thirdTotals = [0, 0, 0];
+
+    for (let i = 0; i < samples; i++) {
+      const frac = samples > 1 ? i / (samples - 1) : 0.5;
+      const s = margin + frac * span;
+      const ti = Math.min(2, Math.floor(frac * 3));
+      thirdTotals[ti]++;
+      if (matchesInk(baselineX + s * ux + t * dx, baselineY + s * uy + t * dy)) {
+        total++;
+        thirds[ti]++;
+      }
+    }
+
+    const cov = total / samples;
+    const balanced =
+      thirds[0] / Math.max(1, thirdTotals[0]) >= 0.52 &&
+      thirds[1] / Math.max(1, thirdTotals[1]) >= 0.52 &&
+      thirds[2] / Math.max(1, thirdTotals[2]) >= 0.52;
+
+    if (cov >= 0.7 && balanced) {
+      hits.push({ t, coverage: cov });
+    }
+  }
+
+  if (hits.length === 0) return none;
+
+  // Group contiguous hit rows into bands and pick the strongest thin underline band
+  const bands: RowHit[][] = [];
+  for (const h of hits) {
+    const last = bands[bands.length - 1];
+    if (last && h.t - last[last.length - 1].t <= tStep * 1.6) {
+      last.push(h);
+    } else {
+      bands.push([h]);
+    }
+  }
+
+  const maxThick = Math.max(2.6, fontSize * 0.22);
+
+  // Check whether a horizontal rule continues into empty whitespace (no text above it) on either side
+  const extendsIntoEmptyMargin = (tMid: number, side: -1 | 1): boolean => {
+    const extSamples = 14;
+    let lineHits = 0;
+    let inBounds = 0;
+    for (let i = 0; i < extSamples; i++) {
+      const frac = i / (extSamples - 1);
+      const s = side === 1 ? width + extNear + frac * (extFar - extNear) : -(extNear + frac * (extFar - extNear));
+      const wx = baselineX + s * ux + tMid * dx;
+      const wy = baselineY + s * uy + tMid * dy;
+      const px = Math.round(wx * renderScale);
+      const py = Math.round(wy * renderScale);
+      if (px < 0 || px >= cw || py < 0 || py >= ch) continue;
+      inBounds++;
+      if (matchesInk(wx, wy)) lineHits++;
+    }
+    if (inBounds < 6 || lineHits / inBounds < 0.75) return false;
+
+    // Check whether the text body band above that same extension strip is empty
+    const bodyRows = 4;
+    let bodyInk = 0;
+    let bodyTotal = 0;
+    for (let r = 0; r < bodyRows; r++) {
+      const bt = -fontSize * (0.18 + (r / (bodyRows - 1)) * 0.45);
+      for (let i = 0; i < extSamples; i++) {
+        const frac = i / (extSamples - 1);
+        const s = side === 1 ? width + extNear + frac * (extFar - extNear) : -(extNear + frac * (extFar - extNear));
+        const wx = baselineX + s * ux + bt * dx;
+        const wy = baselineY + s * uy + bt * dy;
+        const px = Math.round(wx * renderScale);
+        const py = Math.round(wy * renderScale);
+        if (px < rx0 || px >= rx1 || py < ry0 || py >= ry1) continue;
+        bodyTotal++;
+        const idx = ((py - ry0) * rw + (px - rx0)) * 4;
+        if (colorDistSq(data[idx], data[idx + 1], data[idx + 2], bg.r, bg.g, bg.b) > 900) {
+          bodyInk++;
+        }
+      }
+    }
+    return bodyTotal > 0 && bodyInk / bodyTotal < 0.06;
+  };
+
+  for (const band of bands) {
+    const tStart = band[0].t;
+    const tEnd = band[band.length - 1].t;
+    const thickness = tEnd - tStart + tStep;
+    if (thickness > maxThick) continue;
+
+    const tMid = (tStart + tEnd) / 2;
+    if (extendsIntoEmptyMargin(tMid, 1) || extendsIntoEmptyMargin(tMid, -1)) {
+      continue;
+    }
+
+    return {
+      underlined: true,
+      offset: Math.round(tMid * 100) / 100,
+      thickness: Math.round(clamp(thickness, 0.55, 2.2) * 100) / 100,
+    };
+  }
+
+  return none;
+}

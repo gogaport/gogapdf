@@ -3,6 +3,7 @@ import { renderPageToOffscreenCanvas } from './pdfLoader';
 import type { TextBlock } from '../types/editor';
 import {
   createInpaintPatch,
+  detectUnderline,
   isVisuallyBold,
   measureVisualBoldness,
   sampleBoxColors,
@@ -76,6 +77,9 @@ export async function runOcrOnPage(
       bgColor: string;
       inpaintDataUrl?: string;
       visual: VisualBoldMetrics;
+      underline: boolean;
+      underlineOffset?: number;
+      underlineThickness?: number;
     }
 
     const rawLines: RawOcrLine[] = [];
@@ -117,6 +121,21 @@ export async function runOcrOnPage(
             colors.bgColor,
             colors.textColor
           );
+          const ul = detectUnderline(
+            canvas,
+            ocrScale,
+            x,
+            baselineY,
+            width,
+            fontSize,
+            0,
+            colors.bgColor,
+            colors.textColor,
+            1,
+            0,
+            0,
+            1
+          );
           const inpaintDataUrl = createInpaintPatch(canvas, ocrScale, x, y, width, height);
 
           rawLines.push({
@@ -131,6 +150,9 @@ export async function runOcrOnPage(
             bgColor: colors.bgColor,
             inpaintDataUrl,
             visual,
+            underline: ul.underlined,
+            underlineOffset: ul.underlined ? ul.offset : undefined,
+            underlineThickness: ul.underlined ? ul.thickness : undefined,
           });
         }
       }
@@ -164,13 +186,18 @@ export async function runOcrOnPage(
         origY: l.y,
         origWidth: l.width,
         origHeight: l.height,
+        origBaselineX: l.x,
         origBaselineY: l.baselineY,
+        rotation: 0,
         origText: l.text,
         origFontSize: l.fontSize,
         origFontFamily: calibrated.fontFamily,
         origFontWeight: detectedBold ? 700 : 400,
         origBold: detectedBold,
         origItalic: false,
+        origUnderline: l.underline,
+        underlineOffset: l.underlineOffset,
+        underlineThickness: l.underlineThickness,
         origColor: l.textColor,
         origBgColor: l.bgColor,
         origLetterSpacing: calibrated.letterSpacing,
@@ -185,6 +212,7 @@ export async function runOcrOnPage(
         fontWeight: detectedBold ? 700 : 400,
         bold: detectedBold,
         italic: false,
+        underline: l.underline,
         color: l.textColor,
         letterSpacing: calibrated.letterSpacing,
         coverMode: l.inpaintDataUrl ? 'inpaint' : 'auto-solid',

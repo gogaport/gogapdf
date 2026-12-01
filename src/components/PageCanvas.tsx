@@ -173,6 +173,7 @@ export const PageCanvas: React.FC<PageCanvasProps> = ({
         fontFamily: 'arial',
         bold: false,
         italic: false,
+        underline: false,
         color: '#111827',
         bgColor: null,
       });
@@ -334,6 +335,7 @@ export const PageCanvas: React.FC<PageCanvasProps> = ({
         <EditableTextLayer
           pageIndex={pageIndex}
           pageWidth={width}
+          pageHeight={height}
           scale={zoom}
           blocks={blocks}
         />

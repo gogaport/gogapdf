@@ -10,11 +10,17 @@ import {
 } from '../engine/fontManager';
 import { getDocumentFont } from '../engine/documentFontRegistry';
 import { ensureWebFontLoaded, isWebFontVariantReady } from '../engine/webFontLoader';
+import {
+  getMaxRunLengthOnPage,
+  getRotatedBoxAabb,
+  getRotationVectors,
+} from '../engine/textGeometry';
 import { getT } from '../i18n/translations';
 
 interface EditableTextLayerProps {
   pageIndex: number;
   pageWidth: number;
+  pageHeight: number;
   scale: number;
   blocks: TextBlock[];
 }
@@ -23,6 +29,7 @@ interface TextBlockItemProps {
   block: TextBlock;
   pageIndex: number;
   pageWidth: number;
+  pageHeight: number;
   scale: number;
   isSelectTool: boolean;
   isSelected: boolean;
@@ -36,6 +43,7 @@ const TextBlockItem: React.FC<TextBlockItemProps> = React.memo(
     block,
     pageIndex,
     pageWidth,
+    pageHeight,
     scale,
     isSelectTool,
     isSelected,
@@ -89,14 +97,30 @@ const TextBlockItem: React.FC<TextBlockItemProps> = React.memo(
     }, [isEditing, effectiveWebSlug, effectiveWeight, block.italic, block.fontFamily]);
 
     const showCover = block.isModified || block.isDeleted || isEditing;
+    const blockRot = block.rotation || 0;
+    const { ux, uy, dx, dy } = getRotationVectors(blockRot);
+    const rotTransform = blockRot !== 0 ? `rotate(${blockRot}deg)` : undefined;
 
-    // Cover rect matches pdfExporter.ts padding (1.6pt horizontal, 1.4pt vertical)
+    // Cover rect matches pdfExporter.ts padding (tighter bottom avoids clipping close table rules)
     const padX = 1.6;
-    const padY = 1.4;
-    const covLeft = Math.max(0, block.origX - padX) * scale;
-    const covTop = Math.max(0, block.origY - padY) * scale;
-    const covWidth = (block.origWidth + padX * 2) * scale;
-    const covHeight = (block.origHeight + padY * 2) * scale;
+    const padTop = 1.2;
+    const padBottom = 0.6;
+    const useInpaintCover = block.coverMode === 'inpaint' && Boolean(block.inpaintDataUrl);
+    const coverAabb = useInpaintCover
+      ? getRotatedBoxAabb(block.origX, block.origY, block.origWidth, block.origHeight, blockRot)
+      : null;
+    const covLeft = useInpaintCover && coverAabb
+      ? Math.max(0, coverAabb.x - padX) * scale
+      : (block.origX - padX * ux - padTop * dx) * scale;
+    const covTop = useInpaintCover && coverAabb
+      ? Math.max(0, coverAabb.y - padTop) * scale
+      : (block.origY - padX * uy - padTop * dy) * scale;
+    const covWidth = useInpaintCover && coverAabb
+      ? (coverAabb.width + padX * 2) * scale
+      : (block.origWidth + padX * 2) * scale;
+    const covHeight = useInpaintCover && coverAabb
+      ? (coverAabb.height + padTop + padBottom) * scale
+      : (block.origHeight + padTop + padBottom) * scale;
 
     // Resolve full CSS stack: Embedded PDF font -> Exact Fontsource companion -> Bundled TTF
     const resolvedCssFont = getResolvedCssFontFamily(
@@ -110,9 +134,11 @@ const TextBlockItem: React.FC<TextBlockItemProps> = React.memo(
     // Sub-pixel exact baseline alignment matching browser's real fontBoundingBox metrics
     // (fontRevision is read so cache refreshes right after async web font loads)
     void fontRevision;
-    const deltaY = block.y - block.origY;
+    const moveX = block.x - block.origX;
+    const moveY = block.y - block.origY;
     const sizeDelta = (block.fontSize - block.origFontSize) * 0.82;
-    const baselineY = block.origBaselineY + deltaY + sizeDelta;
+    const curBaseX = (block.origBaselineX ?? block.origX) + moveX + sizeDelta * dx;
+    const curBaseY = block.origBaselineY + moveY + sizeDelta * dy;
     const ascentRatio = getFontAscentRatio(block.fontFamily, block.docFontId);
     const descentRatio = docFont?.hasEmbeddedData ? docFont.descentRatio : 0.22;
     const baselineOffsetRatio = getExactBaselineOffsetRatio(
@@ -124,15 +150,21 @@ const TextBlockItem: React.FC<TextBlockItemProps> = React.memo(
       descentRatio,
       block.origText || block.text
     );
-    const textTopPx = (baselineY - block.fontSize * baselineOffsetRatio) * scale;
-    const textLeftPx = block.x * scale;
+    const offsetPt = block.fontSize * baselineOffsetRatio;
+    const textLeftPx = (curBaseX - offsetPt * dx) * scale;
+    const textTopPx = (curBaseY - offsetPt * dy) * scale;
 
     // Measure actual width using the real resolved font metrics so edited boxes fit tightly
     // and never clip newly typed characters on the right edge
-    const maxAvailWidthPx = Math.max(
-      block.origWidth * scale,
-      (pageWidth - block.x - 4) * scale
-    );
+    const maxAvailWidthPx =
+      getMaxRunLengthOnPage(
+        block.x,
+        block.y,
+        blockRot,
+        pageWidth,
+        pageHeight,
+        block.origWidth
+      ) * scale;
     const lines = block.text.split('\n');
     let maxMeasuredPt = 0;
     for (const line of lines) {
@@ -157,7 +189,7 @@ const TextBlockItem: React.FC<TextBlockItemProps> = React.memo(
       )
     );
     const lineHeightPx = block.fontSize * scale * 1.24;
-    const descenderPad = Math.ceil(block.fontSize * scale * 0.22);
+    const descenderPad = Math.ceil(block.fontSize * scale * 0.08);
     const textHeightPx = Math.max(
       block.origHeight * scale,
       lines.length * lineHeightPx + descenderPad
@@ -168,6 +200,15 @@ const TextBlockItem: React.FC<TextBlockItemProps> = React.memo(
     const hasNativeWeight =
       Boolean(docFont?.hasEmbeddedData) ||
       isWebFontVariantReady(effectiveWebSlug, effectiveWeight, block.italic, block.fontFamily);
+
+    const ulThicknessPx = Math.max(
+      1,
+      (block.underlineThickness ?? block.fontSize * 0.072) * scale
+    );
+    const ulOffsetPx = Math.max(
+      0.5,
+      ((block.underlineOffset ?? block.fontSize * 0.13) - block.fontSize * 0.08) * scale
+    );
 
     const fontStyle: React.CSSProperties = {
       fontFamily: resolvedCssFont,
@@ -181,6 +222,11 @@ const TextBlockItem: React.FC<TextBlockItemProps> = React.memo(
           : undefined,
       lineHeight: 1.24,
       color: block.color,
+      textDecoration: block.underline ? 'underline' : undefined,
+      textDecorationColor: block.underline ? block.color : undefined,
+      textDecorationSkipInk: block.underline ? 'none' : undefined,
+      textDecorationThickness: block.underline ? `${ulThicknessPx}px` : undefined,
+      textUnderlineOffset: block.underline ? `${ulOffsetPx}px` : undefined,
     };
 
     const handleClick = (e: React.MouseEvent) => {
@@ -211,11 +257,11 @@ const TextBlockItem: React.FC<TextBlockItemProps> = React.memo(
     const handleDragMove = (e: React.PointerEvent) => {
       if (!dragRef.current) return;
       e.stopPropagation();
-      const dx = (e.clientX - dragRef.current.startClientX) / scale;
-      const dy = (e.clientY - dragRef.current.startClientY) / scale;
+      const moveDx = (e.clientX - dragRef.current.startClientX) / scale;
+      const moveDy = (e.clientY - dragRef.current.startClientY) / scale;
       updateTextBlock(pageIndex, block.id, {
-        x: Math.max(0, dragRef.current.origBlockX + dx),
-        y: Math.max(0, dragRef.current.origBlockY + dy),
+        x: Math.max(0, dragRef.current.origBlockX + moveDx),
+        y: Math.max(0, dragRef.current.origBlockY + moveDy),
       });
     };
 
@@ -235,8 +281,10 @@ const TextBlockItem: React.FC<TextBlockItemProps> = React.memo(
               top: `${covTop}px`,
               width: `${covWidth}px`,
               height: `${covHeight}px`,
+              transform: useInpaintCover ? undefined : rotTransform,
+              transformOrigin: useInpaintCover ? undefined : '0 0',
               backgroundColor:
-                block.coverMode === 'inpaint' && block.inpaintDataUrl
+                useInpaintCover
                   ? 'transparent'
                   : block.coverMode === 'custom'
                     ? block.coverColor
@@ -253,7 +301,7 @@ const TextBlockItem: React.FC<TextBlockItemProps> = React.memo(
                 : ''
             }
           >
-            {block.coverMode === 'inpaint' && block.inpaintDataUrl && (
+            {useInpaintCover && block.inpaintDataUrl && (
               <img
                 src={block.inpaintDataUrl}
                 alt=""
@@ -274,6 +322,8 @@ const TextBlockItem: React.FC<TextBlockItemProps> = React.memo(
               top: `${showCover ? textTopPx : block.origY * scale}px`,
               width: `${showCover ? estimatedWidthPx : block.origWidth * scale + 2}px`,
               height: `${showCover ? textHeightPx : block.origHeight * scale + 2}px`,
+              transform: rotTransform,
+              transformOrigin: rotTransform ? '0 0' : undefined,
               pointerEvents: isSelectTool ? 'auto' : 'none',
               zIndex: isEditing ? 30 : isSelected ? 25 : showCover ? 15 : 10,
             }}
@@ -378,6 +428,7 @@ const TextBlockItem: React.FC<TextBlockItemProps> = React.memo(
 export const EditableTextLayer: React.FC<EditableTextLayerProps> = ({
   pageIndex,
   pageWidth,
+  pageHeight,
   scale,
   blocks,
 }) => {
@@ -397,6 +448,7 @@ export const EditableTextLayer: React.FC<EditableTextLayerProps> = ({
           block={block}
           pageIndex={pageIndex}
           pageWidth={pageWidth}
+          pageHeight={pageHeight}
           scale={scale}
           isSelectTool={isSelectTool}
           isSelected={

@@ -21,6 +21,7 @@ import {
   getLoadedWebFontSubsets,
 } from './webFontLoader';
 import { hexToRgb } from './backgroundPatch';
+import { getRotatedBoxAabb, getRotationVectors } from './textGeometry';
 
 function toPdfColor(hex: string) {
   const { r, g, b } = hexToRgb(hex);
@@ -206,7 +207,7 @@ function wrapTextLines(
 function drawLineWithFontChain(
   page: PDFPage,
   cropBox: { x: number; y: number; width: number; height: number },
-  rotation: number,
+  pageRotation: number,
   line: string,
   vx: number,
   baselineY: number,
@@ -214,7 +215,9 @@ function drawLineWithFontChain(
   fontChain: LoadedFontEntry[],
   color: ReturnType<typeof rgb>,
   rotAngle: ReturnType<typeof degrees>,
-  letterSpacing: number
+  letterSpacing: number,
+  ux: number,
+  uy: number
 ) {
   const primary = fontChain[0];
 
@@ -231,7 +234,7 @@ function drawLineWithFontChain(
   }
 
   if (allInPrimary) {
-    const pt = viewportPointToPdf(cropBox, rotation, vx, baselineY);
+    const pt = viewportPointToPdf(cropBox, pageRotation, vx, baselineY);
     page.drawText(line, {
       x: pt.x,
       y: pt.y,
@@ -256,8 +259,9 @@ function drawLineWithFontChain(
   }
 
   let curX = vx;
+  let curY = baselineY;
   for (const seg of segments) {
-    const pt = viewportPointToPdf(cropBox, rotation, curX, baselineY);
+    const pt = viewportPointToPdf(cropBox, pageRotation, curX, curY);
     page.drawText(seg.text, {
       x: pt.x,
       y: pt.y,
@@ -267,18 +271,21 @@ function drawLineWithFontChain(
       rotate: rotAngle,
     });
     const segW = seg.entry.font.widthOfTextAtSize(seg.text, fontSize);
-    curX += segW + Array.from(seg.text).length * letterSpacing;
+    const advance = segW + Array.from(seg.text).length * letterSpacing;
+    curX += advance * ux;
+    curY += advance * uy;
   }
 }
 
 /**
  * Draw multi-line text at exact unscaled viewport coordinates (vx, firstBaselineY)
- * respecting CropBox, rotation, optional word-wrapping, font fallback chain, and letterSpacing.
+ * respecting CropBox, page rotation, text rotation, word-wrapping, font fallback chain,
+ * letterSpacing, and optional vector underline.
  */
 function drawMultilineText(
   page: PDFPage,
   cropBox: { x: number; y: number; width: number; height: number },
-  rotation: number,
+  pageRotation: number,
   text: string,
   vx: number,
   firstBaselineY: number,
@@ -286,12 +293,18 @@ function drawMultilineText(
   fontChain: LoadedFontEntry[],
   colorHex: string,
   letterSpacing = 0,
-  maxWidth?: number
+  maxWidth?: number,
+  textRotation = 0,
+  underline = false,
+  underlineOffset?: number,
+  underlineThickness?: number
 ) {
   const lines = wrapTextLines(text, fontChain, fontSize, maxWidth);
   const lineHeight = fontSize * 1.24;
   const color = toPdfColor(colorHex);
-  const rotAngle = degrees(((rotation % 360) + 360) % 360);
+  const { ux, uy, dx, dy } = getRotationVectors(textRotation);
+  const pdfAngle = (((pageRotation - textRotation) % 360) + 360) % 360;
+  const rotAngle = degrees(pdfAngle);
   const useTracking = Math.abs(letterSpacing) >= 0.05;
 
   if (useTracking) {
@@ -301,19 +314,47 @@ function drawMultilineText(
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
     if (!line) continue;
+    const lineBaseX = vx + i * lineHeight * dx;
+    const lineBaseY = firstBaselineY + i * lineHeight * dy;
+
     drawLineWithFontChain(
       page,
       cropBox,
-      rotation,
+      pageRotation,
       line,
-      vx,
-      firstBaselineY + i * lineHeight,
+      lineBaseX,
+      lineBaseY,
       fontSize,
       fontChain,
       color,
       rotAngle,
-      useTracking ? letterSpacing : 0
+      useTracking ? letterSpacing : 0,
+      ux,
+      uy
     );
+
+    if (underline && line.trim().length > 0) {
+      const trimmedEnd = line.replace(/\s+$/, '');
+      const charCount = Array.from(trimmedEnd).length;
+      const lineW =
+        measureWidthInChain(trimmedEnd, fontChain, fontSize) +
+        (useTracking ? Math.max(0, charCount - 1) * letterSpacing : 0);
+      if (lineW > 0.5) {
+        const ulOffset = underlineOffset ?? fontSize * 0.13;
+        const ulThick = underlineThickness ?? Math.max(0.55, fontSize * 0.072);
+        const ulBLX = lineBaseX + (ulOffset + ulThick / 2) * dx;
+        const ulBLY = lineBaseY + (ulOffset + ulThick / 2) * dy;
+        const ulPt = viewportPointToPdf(cropBox, pageRotation, ulBLX, ulBLY);
+        page.drawRectangle({
+          x: ulPt.x,
+          y: ulPt.y,
+          width: lineW,
+          height: ulThick,
+          color,
+          rotate: rotAngle,
+        });
+      }
+    }
   }
 
   if (useTracking) {
@@ -585,25 +626,44 @@ export async function exportEditedPdf({
     for (const block of blocks) {
       if (!block.isModified && !block.isDeleted) continue;
 
+      const blockRot = block.rotation || 0;
+      const { ux, uy, dx, dy } = getRotationVectors(blockRot);
+      const blockPdfAngle = degrees((((rotation - blockRot) % 360) + 360) % 360);
+
       const padX = 1.6;
-      const padY = 1.4;
-      const covX = Math.max(0, block.origX - padX);
-      const covY = Math.max(0, block.origY - padY);
+      const padTop = 1.2;
+      const padBottom = 0.6;
       const covW = block.origWidth + padX * 2;
-      const covH = block.origHeight + padY * 2;
+      const covH = block.origHeight + padTop + padBottom;
 
       if (block.coverMode !== 'transparent') {
-        const covPt = viewportPointToPdf(cropBox, rotation, covX, covY + covH);
+        const covOriginX = block.origX - padX * ux - padTop * dx;
+        const covOriginY = block.origY - padX * uy - padTop * dy;
+        const covBLX = covOriginX + covH * dx;
+        const covBLY = covOriginY + covH * dy;
+        const covPt = viewportPointToPdf(cropBox, rotation, covBLX, covBLY);
 
         if (block.coverMode === 'inpaint' && block.inpaintDataUrl) {
           try {
             const patchBytes = await dataUrlToBytes(block.inpaintDataUrl);
             const patchImg = await pdfDoc.embedPng(patchBytes);
+            const aabb = getRotatedBoxAabb(
+              block.origX,
+              block.origY,
+              block.origWidth,
+              block.origHeight,
+              blockRot
+            );
+            const ix = Math.max(0, aabb.x - padX);
+            const iy = Math.max(0, aabb.y - padTop);
+            const iw = aabb.width + padX * 2;
+            const ih = aabb.height + padTop + padBottom;
+            const inpaintPt = viewportPointToPdf(cropBox, rotation, ix, iy + ih);
             page.drawImage(patchImg, {
-              x: covPt.x,
-              y: covPt.y,
-              width: covW,
-              height: covH,
+              x: inpaintPt.x,
+              y: inpaintPt.y,
+              width: iw,
+              height: ih,
               rotate: rotAngle,
             });
           } catch {
@@ -613,7 +673,7 @@ export async function exportEditedPdf({
               width: covW,
               height: covH,
               color: toPdfColor(block.coverColor || block.origBgColor),
-              rotate: rotAngle,
+              rotate: blockPdfAngle,
             });
           }
         } else {
@@ -627,7 +687,7 @@ export async function exportEditedPdf({
             width: covW,
             height: covH,
             color: toPdfColor(fillHex),
-            rotate: rotAngle,
+            rotate: blockPdfAngle,
           });
         }
       }
@@ -642,21 +702,28 @@ export async function exportEditedPdf({
           bold: block.bold,
           italic: block.italic,
         });
-        const deltaY = block.y - block.origY;
+        const moveX = block.x - block.origX;
+        const moveY = block.y - block.origY;
         const sizeDelta = (block.fontSize - block.origFontSize) * 0.82;
-        const baselineY = block.origBaselineY + deltaY + sizeDelta;
+        const baseX = (block.origBaselineX ?? block.origX) + moveX + sizeDelta * dx;
+        const baseY = block.origBaselineY + moveY + sizeDelta * dy;
 
         drawMultilineText(
           page,
           cropBox,
           rotation,
           block.text,
-          block.x,
-          baselineY,
+          baseX,
+          baseY,
           block.fontSize,
           fontChain,
           block.color,
-          block.letterSpacing
+          block.letterSpacing,
+          undefined,
+          blockRot,
+          Boolean(block.underline),
+          block.underlineOffset,
+          block.underlineThickness
         );
       }
     }
@@ -736,7 +803,9 @@ export async function exportEditedPdf({
             fontChain,
             item.color,
             0,
-            Math.max(20, item.width - 4)
+            Math.max(20, item.width - 4),
+            0,
+            Boolean(item.underline)
           );
         }
       }

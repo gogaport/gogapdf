@@ -7,6 +7,7 @@ import {
   Plus,
   RotateCcw,
   Trash2,
+  Underline,
 } from 'lucide-react';
 import type {
   CoverMode,
@@ -24,6 +25,7 @@ import {
 } from '../engine/documentFontRegistry';
 import { formatWeightLabel } from '../engine/fontInspector';
 import { ensureWebFontLoaded } from '../engine/webFontLoader';
+import { getRotatedBoxAabb } from '../engine/textGeometry';
 
 interface FloatingToolbarProps {
   pageIndex: number;
@@ -52,17 +54,28 @@ export const FloatingToolbar: React.FC<FloatingToolbarProps> = ({
 
   if (!selectedTextBlock && !selectedOverlay) return null;
 
-  const anchorX = selectedTextBlock ? selectedTextBlock.x : selectedOverlay!.x;
-  const anchorY = selectedTextBlock ? selectedTextBlock.y : selectedOverlay!.y;
-  const anchorW = selectedTextBlock ? selectedTextBlock.width : selectedOverlay!.width;
+  const anchorBox = selectedTextBlock
+    ? getRotatedBoxAabb(
+        selectedTextBlock.x,
+        selectedTextBlock.y,
+        selectedTextBlock.width,
+        selectedTextBlock.height,
+        selectedTextBlock.rotation || 0
+      )
+    : {
+        x: selectedOverlay!.x,
+        y: selectedOverlay!.y,
+        width: selectedOverlay!.width,
+        height: selectedOverlay!.height,
+      };
 
-  const scaledTop = anchorY * scale;
-  // Float cleanly above the element and its drag grip pill so it never covers either
+  const scaledTop = anchorBox.y * scale;
+  // Float cleanly above the element (using rotated AABB for vertical text)
   const topPx = scaledTop - 58;
 
   const pagePxWidth = pageWidth * scale;
-  const estToolbarW = selectedOverlay?.kind === 'image' ? 96 : 450;
-  const centerPx = (anchorX + anchorW / 2) * scale;
+  const estToolbarW = selectedOverlay?.kind === 'image' ? 96 : 480;
+  const centerPx = (anchorBox.x + anchorBox.width / 2) * scale;
   const leftPx = Math.max(
     4,
     Math.min(Math.max(4, pagePxWidth - estToolbarW - 4), centerPx - estToolbarW / 2)
@@ -375,6 +388,21 @@ export const FloatingToolbar: React.FC<FloatingToolbarProps> = ({
           <Italic className="w-3.5 h-3.5" />
         </button>
 
+        <button
+          type="button"
+          title={t.underline}
+          onClick={() =>
+            updateTextBlock(pageIndex, b.id, { underline: !b.underline }, true)
+          }
+          className={`w-7 h-7 rounded flex items-center justify-center cursor-pointer transition-colors ${
+            b.underline
+              ? 'bg-neutral-900 text-white dark:bg-neutral-100 dark:text-neutral-900'
+              : 'hover:bg-neutral-200/60 dark:hover:bg-neutral-800'
+          }`}
+        >
+          <Underline className="w-3.5 h-3.5" />
+        </button>
+
         {/* Text Color */}
         <label
           title={t.textColor}
@@ -650,6 +678,21 @@ export const FloatingToolbar: React.FC<FloatingToolbarProps> = ({
           }`}
         >
           <Italic className="w-3.5 h-3.5" />
+        </button>
+
+        <button
+          type="button"
+          title={t.underline}
+          onClick={() =>
+            updateOverlay(pageIndex, o.id, { underline: !o.underline }, true)
+          }
+          className={`w-7 h-7 rounded flex items-center justify-center cursor-pointer transition-colors ${
+            o.underline
+              ? 'bg-neutral-900 text-white dark:bg-neutral-100 dark:text-neutral-900'
+              : 'hover:bg-neutral-200/60 dark:hover:bg-neutral-800'
+          }`}
+        >
+          <Underline className="w-3.5 h-3.5" />
         </button>
 
         <label

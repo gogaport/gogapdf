@@ -277,6 +277,9 @@ const OverlayItemView: React.FC<OverlayItemViewProps> = React.memo(
             fontSynthesis: hasNativeWeight ? 'style' : undefined,
             lineHeight: 1.24,
             color: item.color,
+            textDecoration: item.underline ? 'underline' : undefined,
+            textDecorationColor: item.underline ? item.color : undefined,
+            textDecorationSkipInk: item.underline ? 'none' : undefined,
           };
 
           return (

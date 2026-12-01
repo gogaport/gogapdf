@@ -29,7 +29,10 @@ export interface TextBlock {
   origY: number;
   origWidth: number;
   origHeight: number;
+  origBaselineX: number;
   origBaselineY: number;
+  /** CSS clockwise rotation in degrees (0 = horizontal, -90 = bottom-to-top, 90 = top-to-bottom, 180 = inverted) */
+  rotation: number;
   origText: string;
   origFontSize: number;
   origFontFamily: FontFamily;
@@ -38,6 +41,9 @@ export interface TextBlock {
   origWebFontSlug?: string | null;
   origBold: boolean;
   origItalic: boolean;
+  origUnderline: boolean;
+  underlineOffset?: number;
+  underlineThickness?: number;
   origColor: string;
   origBgColor: string;
   origLetterSpacing: number;
@@ -56,6 +62,7 @@ export interface TextBlock {
   webFontSlug?: string | null;
   bold: boolean;
   italic: boolean;
+  underline: boolean;
   color: string;
   letterSpacing: number;
   coverMode: CoverMode;
@@ -81,6 +88,7 @@ export interface FreeTextItem {
   webFontSlug?: string | null;
   bold: boolean;
   italic: boolean;
+  underline?: boolean;
   color: string;
   bgColor: string | null;
 }

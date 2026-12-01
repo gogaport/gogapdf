@@ -19,6 +19,7 @@ import {
 } from '../engine/documentFontRegistry';
 import { clearFontMetricsCache } from '../engine/fontManager';
 import { onWebFontLoaded } from '../engine/webFontLoader';
+import { getRotatedBoxAabb } from '../engine/textGeometry';
 
 const MAX_HISTORY = 60;
 
@@ -335,13 +336,20 @@ export const useEditorStore = create<EditorState>((set, get) => ({
       if (merged.coverMode === 'inpaint' && !merged.inpaintDataUrl) {
         const entry = getPageCanvas(pageIndex);
         if (entry) {
-          merged.inpaintDataUrl = createInpaintPatch(
-            entry.canvas,
-            entry.scale,
+          const aabb = getRotatedBoxAabb(
             merged.origX,
             merged.origY,
             merged.origWidth,
-            merged.origHeight
+            merged.origHeight,
+            merged.rotation || 0
+          );
+          merged.inpaintDataUrl = createInpaintPatch(
+            entry.canvas,
+            entry.scale,
+            aabb.x,
+            aabb.y,
+            aabb.width,
+            aabb.height
           );
         }
       }
@@ -356,6 +364,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
         merged.fontSize !== merged.origFontSize ||
         merged.bold !== merged.origBold ||
         merged.italic !== merged.origItalic ||
+        merged.underline !== merged.origUnderline ||
         merged.color !== merged.origColor ||
         Math.abs(merged.letterSpacing - merged.origLetterSpacing) > 0.01 ||
         Math.abs(merged.x - merged.origX) > 0.5 ||
@@ -399,6 +408,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
                 webFontSlug: b.origWebFontSlug,
                 bold: b.origBold,
                 italic: b.origItalic,
+                underline: b.origUnderline,
                 color: b.origColor,
                 letterSpacing: b.origLetterSpacing,
                 coverMode: b.isTexturedBg ? 'inpaint' : 'auto-solid',
@@ -430,13 +440,20 @@ export const useEditorStore = create<EditorState>((set, get) => ({
           if (b.id !== id) return b;
           let inpaintDataUrl = b.inpaintDataUrl;
           if (b.coverMode === 'inpaint' && !inpaintDataUrl && entry) {
-            inpaintDataUrl = createInpaintPatch(
-              entry.canvas,
-              entry.scale,
+            const aabb = getRotatedBoxAabb(
               b.origX,
               b.origY,
               b.origWidth,
-              b.origHeight
+              b.origHeight,
+              b.rotation || 0
+            );
+            inpaintDataUrl = createInpaintPatch(
+              entry.canvas,
+              entry.scale,
+              aabb.x,
+              aabb.y,
+              aabb.width,
+              aabb.height
             );
           }
           return {

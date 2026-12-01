@@ -16,12 +16,18 @@ import {
   type DocumentFontEntry,
 } from './documentFontRegistry';
 import {
+  detectUnderline,
   estimateVisualWeight,
   isVisuallyBold,
   measureVisualBoldness,
   sampleBoxColors,
   type VisualBoldMetrics,
 } from './backgroundPatch';
+import {
+  getRotatedBoxAabb,
+  getRotationVectors,
+  normalizeTextAngle,
+} from './textGeometry';
 
 interface RawRun {
   str: string;
@@ -31,7 +37,12 @@ interface RawRun {
   y: number;
   width: number;
   height: number;
+  ascent: number;
+  baselineX: number;
   baselineY: number;
+  rotation: number;
+  along: number;
+  perp: number;
   fontSize: number;
   fontFamily: FontFamily;
   familyConfidence: 'exact' | 'category' | 'unknown';
@@ -39,11 +50,14 @@ interface RawRun {
   bold: boolean;
   boldCertainty: 'explicit' | 'unknown';
   italic: boolean;
+  underline: boolean;
+  underlineReliable: boolean;
+  underlineOffset: number;
+  underlineThickness: number;
   textColor: string;
   bgColor: string;
   isTexturedBg: boolean;
   visualBold: VisualBoldMetrics;
-  isRotated: boolean;
 }
 
 interface PdfJsTextItem {
@@ -87,10 +101,10 @@ function weightedAvg(items: Array<{ value: number; weight: number }>): number {
  *  1) Rebuilt embedded OpenType/TrueType binary (exact glyphs, exact weights 100-900, clean Unicode cmap)
  *  2) PDF.js FontFaceObject metadata & Fontsource companion resolution
  *  3) Operator-list stroke bold (Tr=2) + double-strike fake bold deduplication + shear italic
- *  4) Rendered canvas visual stem-thickness & active-ink density analysis
+ *  4) Rendered canvas visual stem-thickness, active-ink density & underline analysis
  *
- * Keeps different PDF fonts and bold/regular runs cleanly separated so editing one phrase
- * never turns adjacent bold text into regular or alters untouched portions of a line.
+ * Supports horizontal, vertical (±90°), upside-down (180°), and arbitrarily rotated runs.
+ * Keeps different PDF fonts, underline states, and bold/regular runs cleanly separated.
  */
 export async function extractTextBlocksFromPage(
   page: PDFPageProxy,
@@ -99,6 +113,7 @@ export async function extractTextBlocksFromPage(
   sampleScale: number
 ): Promise<{ blocks: TextBlock[]; isLikelyScan: boolean }> {
   const viewport = page.getViewport({ scale: 1 });
+  const pageDiag = Math.hypot(viewport.width, viewport.height);
   const [textContent, strokeBoldFonts] = await Promise.all([
     page.getTextContent({ includeMarkedContent: false }),
     detectStrokeBoldFonts(page),
@@ -135,17 +150,21 @@ export async function extractTextBlocksFromPage(
 
     // Transform item matrix into unscaled viewport coordinates (top-left origin)
     const tx = pdfjsLib.Util.transform(viewport.transform, item.transform);
-    const fontSize = Math.max(
-      5,
-      Math.hypot(tx[2], tx[3]) || Math.hypot(tx[0], tx[1]) || 12
-    );
+    const scaleX = Math.hypot(tx[0], tx[1]);
+    const scaleY = Math.hypot(tx[2], tx[3]);
+    const fontSize = Math.max(5, scaleY || scaleX || 12);
 
-    // Detect vertical/rotated text (e.g., 90° margin stamp)
-    const isRotated = Math.abs(tx[1]) > fontSize * 0.18;
+    // Exact screen-space rotation angle along baseline (0° right, -90° up, 90° down, 180° left)
+    const rotation =
+      scaleX > 1e-3 ? normalizeTextAngle(Math.atan2(tx[1], tx[0])) : 0;
+    const { ux, uy, dx, dy } = getRotationVectors(rotation);
 
-    // Detect synthetic italic (oblique shear in text matrix: non-zero tx[2] relative to tx[3])
-    const shearRatio = !isRotated && Math.abs(tx[3]) > 1 ? Math.abs(tx[2] / tx[3]) : 0;
-    const isShearedItalic = shearRatio > 0.09 && shearRatio < 0.7;
+    // Detect synthetic oblique shear in text matrix (works for horizontal and rotated runs)
+    const shearCos =
+      scaleX > 1 && scaleY > 1
+        ? Math.abs((tx[0] * tx[2] + tx[1] * tx[3]) / (scaleX * scaleY))
+        : 0;
+    const isShearedItalic = shearCos > 0.09 && shearCos < 0.6;
 
     const style = styles[item.fontName];
     const ascent =
@@ -155,19 +174,30 @@ export async function extractTextBlocksFromPage(
         ? Math.abs(style.descent)
         : 0.22;
 
+    const baselineX = tx[4];
     const baselineY = tx[5];
-    const x = tx[4];
-    const height = Math.max(fontSize * (ascent + descent), item.height || fontSize * 1.12);
-    const y = baselineY - fontSize * ascent;
+    const hasFontMetrics =
+      Boolean(style?.ascent && style.ascent > 0 && style.ascent < 1.5);
+    const height = hasFontMetrics
+      ? fontSize * (ascent + descent)
+      : Math.max(fontSize * (ascent + descent), item.height || fontSize * 1.12);
+
+    // Local top-left anchor (so CSS rotate(rotation) around 0 0 aligns baseline to (baselineX, baselineY))
+    const x = baselineX - fontSize * ascent * dx;
+    const y = baselineY - fontSize * ascent * dy;
 
     let width = item.width > 0 ? item.width : str.length * fontSize * 0.52;
-    width = Math.max(3, Math.min(width, viewport.width));
+    width = Math.max(3, Math.min(width, pageDiag));
 
-    // Check for double-strike fake bold (identical string overprinted within ~1.2pt)
+    const along = baselineX * ux + baselineY * uy;
+    const perp = baselineX * dx + baselineY * dy;
+
+    // Check for double-strike fake bold (identical string overprinted within ~1.25pt)
     const duplicate = runs.find(
       (r) =>
         r.str === str &&
-        Math.abs(r.x - x) <= 1.25 &&
+        Math.abs(r.rotation - rotation) <= 2 &&
+        Math.abs(r.baselineX - baselineX) <= 1.25 &&
         Math.abs(r.baselineY - baselineY) <= 1.25 &&
         Math.abs(r.fontSize - fontSize) <= 0.6
     );
@@ -175,23 +205,53 @@ export async function extractTextBlocksFromPage(
       duplicate.bold = true;
       duplicate.fontWeight = Math.max(duplicate.fontWeight, 700);
       duplicate.boldCertainty = 'explicit';
-      duplicate.width = Math.max(duplicate.width, x + width - duplicate.x);
+      duplicate.width = Math.max(duplicate.width, along + width - duplicate.along);
       continue;
     }
 
     const meta = getFontMeta(item.fontName);
-    const colors = sampleBoxColors(sampleCanvas, sampleScale, x, y, width, height);
-    const visualBold = measureVisualBoldness(
+    const aabb = getRotatedBoxAabb(x, y, width, height, rotation);
+    const colors = sampleBoxColors(
       sampleCanvas,
       sampleScale,
-      x,
-      y,
-      width,
-      height,
-      fontSize,
-      colors.bgColor,
-      colors.textColor
+      aabb.x,
+      aabb.y,
+      aabb.width,
+      aabb.height
     );
+    const visualBold =
+      rotation === 0
+        ? measureVisualBoldness(
+            sampleCanvas,
+            sampleScale,
+            aabb.x,
+            aabb.y,
+            aabb.width,
+            aabb.height,
+            fontSize,
+            colors.bgColor,
+            colors.textColor
+          )
+        : { stemRatio: 0, inkDensity: 0, samples: 0 };
+
+    const underlineReliable = width >= Math.max(6, fontSize * 0.6);
+    const ul = underlineReliable
+      ? detectUnderline(
+          sampleCanvas,
+          sampleScale,
+          baselineX,
+          baselineY,
+          width,
+          fontSize,
+          rotation,
+          colors.bgColor,
+          colors.textColor,
+          ux,
+          uy,
+          dx,
+          dy
+        )
+      : { underlined: false, offset: 0, thickness: 0 };
 
     runs.push({
       str,
@@ -201,7 +261,12 @@ export async function extractTextBlocksFromPage(
       y,
       width,
       height,
+      ascent,
+      baselineX,
       baselineY,
+      rotation,
+      along,
+      perp,
       fontSize,
       fontFamily: meta.family,
       familyConfidence: meta.familyConfidence,
@@ -209,11 +274,14 @@ export async function extractTextBlocksFromPage(
       bold: meta.bold,
       boldCertainty: meta.boldCertainty,
       italic: meta.italic || isShearedItalic,
+      underline: ul.underlined,
+      underlineReliable,
+      underlineOffset: ul.offset,
+      underlineThickness: ul.thickness,
       textColor: colors.textColor,
       bgColor: colors.bgColor,
       isTexturedBg: colors.isTexturedBg,
       visualBold,
-      isRotated,
     });
   }
 
@@ -224,7 +292,7 @@ export async function extractTextBlocksFromPage(
   >();
 
   for (const r of runs) {
-    if (r.isRotated || r.visualBold.samples < 5) continue;
+    if (r.rotation !== 0 || r.visualBold.samples < 5) continue;
     let agg = perFontVisual.get(r.pdfFontName);
     if (!agg) {
       agg = { stems: [], dens: [], totalSamples: 0 };
@@ -274,8 +342,6 @@ export async function extractTextBlocksFromPage(
         r.fontWeight = Math.max(r.fontWeight, 700);
       }
     } else if (r.boldCertainty === 'unknown') {
-      // Obfuscated font name (e.g. CIDFont+F2 / TT1) or Chrome Type3 variable font:
-      // use page-wide font visual weight (can recover 500 Medium / 600 SemiBold / 700 Bold!)
       const estW = fontAgg
         ? estimateVisualWeight(fontAgg, pageBaselineStem)
         : estimateVisualWeight(r.visualBold, pageBaselineStem);
@@ -290,7 +356,6 @@ export async function extractTextBlocksFromPage(
         }
       }
     } else if (
-      // Safety net: even if font name looked regular, catch isolated per-run synthetic bold
       r.fontWeight <= 400 &&
       pageBaselineStem &&
       r.visualBold.samples >= 12 &&
@@ -320,81 +385,107 @@ export async function extractTextBlocksFromPage(
     })
   );
 
-  // Sort runs top-to-bottom, then left-to-right within same baseline tolerance
-  runs.sort((a, b) => {
-    const dy = a.baselineY - b.baselineY;
-    if (Math.abs(dy) > Math.min(a.fontSize, b.fontSize) * 0.35) {
-      return dy;
-    }
-    return a.x - b.x;
-  });
-
-  // Group adjacent runs ONLY when they share the exact same style and PDF font
-  const grouped: RawRun[] = [];
+  // Bucket runs by rotation angle (quantized to 2°), then sort & group along each bucket's reading axis
+  const buckets = new Map<number, RawRun[]>();
   for (const run of runs) {
-    const prev = grouped[grouped.length - 1];
-    if (!prev || prev.isRotated || run.isRotated) {
-      grouped.push({ ...run });
-      continue;
+    const key = Math.round(run.rotation / 2) * 2;
+    let list = buckets.get(key);
+    if (!list) {
+      list = [];
+      buckets.set(key, list);
     }
+    list.push(run);
+  }
 
-    const maxFs = Math.max(prev.fontSize, run.fontSize);
-    const sameLine = Math.abs(prev.baselineY - run.baselineY) <= maxFs * 0.25;
-    const sameSize = Math.abs(prev.fontSize - run.fontSize) <= maxFs * 0.06;
-    const sameStyle =
-      prev.fontFamily === run.fontFamily &&
-      prev.bold === run.bold &&
-      prev.fontWeight === run.fontWeight &&
-      prev.italic === run.italic;
-    const sameBroadStyle =
-      prev.fontFamily === run.fontFamily &&
-      prev.bold === run.bold &&
-      prev.italic === run.italic &&
-      Math.abs(prev.fontWeight - run.fontWeight) <= 100;
+  const grouped: RawRun[] = [];
+  for (const bucketRuns of buckets.values()) {
+    bucketRuns.sort((a, b) => {
+      const dPerp = a.perp - b.perp;
+      if (Math.abs(dPerp) > Math.min(a.fontSize, b.fontSize) * 0.35) {
+        return dPerp;
+      }
+      return a.along - b.along;
+    });
 
-    const prevRight = prev.x + prev.width;
-    const gap = run.x - prevRight;
+    const bucketGrouped: RawRun[] = [];
+    for (const run of bucketRuns) {
+      const prev = bucketGrouped[bucketGrouped.length - 1];
+      if (!prev || Math.abs(prev.rotation - run.rotation) > 2) {
+        bucketGrouped.push({ ...run });
+        continue;
+      }
 
-    // Never merge across different PDF font objects unless:
-    //  a) literally touching characters inside the same word (gap <= 0.08 * fs, e.g. fallback glyph), OR
-    //  b) both subsets belong to the exact same typeface family + style separated by a normal word space
-    const sameTypefaceFamily =
-      Boolean(prev.baseFamilyName) && prev.baseFamilyName === run.baseFamilyName;
-    const isIntraWordFallback =
-      sameBroadStyle && gap >= -maxFs * 0.2 && gap <= maxFs * 0.08;
-    const samePdfFont =
-      prev.pdfFontName === run.pdfFontName ||
-      isIntraWordFallback ||
-      (sameStyle && sameTypefaceFamily && gap >= -maxFs * 0.2 && gap <= maxFs * 0.45);
+      const maxFs = Math.max(prev.fontSize, run.fontSize);
+      const sameLine = Math.abs(prev.perp - run.perp) <= maxFs * 0.25;
+      const sameSize = Math.abs(prev.fontSize - run.fontSize) <= maxFs * 0.06;
+      const sameUnderline =
+        !prev.underlineReliable ||
+        !run.underlineReliable ||
+        prev.underline === run.underline;
+      const sameStyle =
+        prev.fontFamily === run.fontFamily &&
+        prev.bold === run.bold &&
+        prev.fontWeight === run.fontWeight &&
+        prev.italic === run.italic &&
+        sameUnderline;
+      const sameBroadStyle =
+        prev.fontFamily === run.fontFamily &&
+        prev.bold === run.bold &&
+        prev.italic === run.italic &&
+        sameUnderline &&
+        Math.abs(prev.fontWeight - run.fontWeight) <= 100;
 
-    // Keep distant table columns / form fields cleanly separate
-    const reasonableGap = gap >= -maxFs * 0.3 && gap <= maxFs * 0.88;
-    const sameColor =
-      gap <= maxFs * 0.2 || hexColorDistance(prev.textColor, run.textColor) < 42;
+      const prevEnd = prev.along + prev.width;
+      const gap = run.along - prevEnd;
 
-    if (
-      sameLine &&
-      sameSize &&
-      (sameStyle || isIntraWordFallback) &&
-      samePdfFont &&
-      reasonableGap &&
-      sameColor
-    ) {
-      const needsSpace =
-        gap > maxFs * 0.16 &&
-        !prev.str.endsWith(' ') &&
-        !run.str.startsWith(' ');
-      prev.str = prev.str + (needsSpace ? ' ' : '') + run.str;
-      const newRight = Math.max(prevRight, run.x + run.width);
-      prev.width = newRight - prev.x;
-      prev.y = Math.min(prev.y, run.y);
-      const bottom = Math.max(prev.y + prev.height, run.y + run.height);
-      prev.height = bottom - prev.y;
-      prev.baselineY = (prev.baselineY + run.baselineY) / 2;
-      prev.fontSize = (prev.fontSize + run.fontSize) / 2;
-    } else {
-      grouped.push({ ...run });
+      const sameTypefaceFamily =
+        Boolean(prev.baseFamilyName) && prev.baseFamilyName === run.baseFamilyName;
+      const isIntraWordFallback =
+        sameBroadStyle && gap >= -maxFs * 0.2 && gap <= maxFs * 0.08;
+      const samePdfFont =
+        prev.pdfFontName === run.pdfFontName ||
+        isIntraWordFallback ||
+        (sameStyle && sameTypefaceFamily && gap >= -maxFs * 0.2 && gap <= maxFs * 0.45);
+
+      const reasonableGap = gap >= -maxFs * 0.3 && gap <= maxFs * 0.88;
+      const sameColor =
+        gap <= maxFs * 0.2 || hexColorDistance(prev.textColor, run.textColor) < 42;
+
+      if (
+        sameLine &&
+        sameSize &&
+        (sameStyle || isIntraWordFallback) &&
+        samePdfFont &&
+        reasonableGap &&
+        sameColor
+      ) {
+        const needsSpace =
+          gap > maxFs * 0.16 &&
+          !prev.str.endsWith(' ') &&
+          !run.str.startsWith(' ');
+        const { ux, uy, dx, dy } = getRotationVectors(prev.rotation);
+        prev.str = prev.str + (needsSpace ? ' ' : '') + run.str;
+        const newEnd = Math.max(prevEnd, run.along + run.width);
+        prev.width = newEnd - prev.along;
+        prev.height = Math.max(prev.height, run.height);
+        prev.ascent = Math.max(prev.ascent, run.ascent);
+        prev.fontSize = (prev.fontSize + run.fontSize) / 2;
+        prev.perp = (prev.perp + run.perp) / 2;
+        prev.baselineX = prev.along * ux + prev.perp * dx;
+        prev.baselineY = prev.along * uy + prev.perp * dy;
+        prev.x = prev.baselineX - prev.fontSize * prev.ascent * dx;
+        prev.y = prev.baselineY - prev.fontSize * prev.ascent * dy;
+        if (run.underlineReliable && !prev.underlineReliable) {
+          prev.underline = run.underline;
+          prev.underlineReliable = true;
+          prev.underlineOffset = run.underlineOffset;
+          prev.underlineThickness = run.underlineThickness;
+        }
+      } else {
+        bucketGrouped.push({ ...run });
+      }
     }
+    grouped.push(...bucketGrouped);
   }
 
   // Ensure needed browser bundled TTF variants are loaded as fallback before width calibration
@@ -420,13 +511,31 @@ export async function extractTextBlocksFromPage(
 
   // Convert grouped runs to finalized TextBlocks with exact embedded font + 0.1pt size precision
   const blocks: TextBlock[] = grouped.map((g, idx) => {
+    const aabb = getRotatedBoxAabb(g.x, g.y, g.width, g.height, g.rotation);
     const colors = sampleBoxColors(
       sampleCanvas,
       sampleScale,
-      g.x,
-      g.y,
+      aabb.x,
+      aabb.y,
+      aabb.width,
+      aabb.height
+    );
+
+    const { ux, uy, dx, dy } = getRotationVectors(g.rotation);
+    const ul = detectUnderline(
+      sampleCanvas,
+      sampleScale,
+      g.baselineX,
+      g.baselineY,
       g.width,
-      g.height
+      g.fontSize,
+      g.rotation,
+      colors.bgColor,
+      colors.textColor,
+      ux,
+      uy,
+      dx,
+      dy
     );
 
     // Keep 0.1pt precision so small fonts (e.g. 8.2pt -> 8.5pt) never visibly jump in size
@@ -452,6 +561,10 @@ export async function extractTextBlocksFromPage(
       g.fontWeight
     );
 
+    const finalHeight = ul.underlined
+      ? Math.max(g.height, g.fontSize * g.ascent + ul.offset + ul.thickness / 2 + 0.25)
+      : g.height;
+
     return {
       id: `pdf-p${pageIndex}-${idx}-${Math.round(g.x)}-${Math.round(g.y)}`,
       pageIndex,
@@ -459,8 +572,10 @@ export async function extractTextBlocksFromPage(
       origX: g.x,
       origY: g.y,
       origWidth: g.width,
-      origHeight: g.height,
+      origHeight: finalHeight,
+      origBaselineX: g.baselineX,
       origBaselineY: g.baselineY,
+      rotation: g.rotation,
       origText: trimmedText,
       origFontSize: preciseFs,
       origFontFamily: calibrated.fontFamily,
@@ -469,6 +584,9 @@ export async function extractTextBlocksFromPage(
       origWebFontSlug: activeWebSlug,
       origBold: g.bold,
       origItalic: g.italic,
+      origUnderline: ul.underlined,
+      underlineOffset: ul.underlined ? ul.offset : undefined,
+      underlineThickness: ul.underlined ? ul.thickness : undefined,
       origColor: colors.textColor,
       origBgColor: colors.bgColor,
       origLetterSpacing: calibrated.letterSpacing,
@@ -477,7 +595,7 @@ export async function extractTextBlocksFromPage(
       x: g.x,
       y: g.y,
       width: g.width,
-      height: g.height,
+      height: finalHeight,
       fontSize: preciseFs,
       fontFamily: calibrated.fontFamily,
       docFontId: activeDocFontId,
@@ -485,6 +603,7 @@ export async function extractTextBlocksFromPage(
       webFontSlug: activeWebSlug,
       bold: g.bold,
       italic: g.italic,
+      underline: ul.underlined,
       color: colors.textColor,
       letterSpacing: calibrated.letterSpacing,
       coverMode: colors.isTexturedBg ? 'inpaint' : 'auto-solid',
