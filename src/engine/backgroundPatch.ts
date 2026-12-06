@@ -373,7 +373,7 @@ export function estimateVisualWeight(
     if ((rel >= 1.28 && metrics.inkDensity >= 0.35) || (metrics.stemRatio >= 0.123 && metrics.inkDensity >= 0.38)) {
       return 600;
     }
-    if (rel >= 1.14 && metrics.inkDensity >= 0.32) {
+    if (rel >= 1.20 && metrics.inkDensity >= 0.34) {
       return 500;
     }
     return 400;
@@ -769,4 +769,263 @@ export function detectUnderline(
   }
 
   return none;
+}
+
+export interface RefinedInkBounds {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+/**
+ * Snap a horizontal text block's bounding box to its actual rendered ink pixels on the
+ * PDF.js canvas while respecting neighbor column limits and ignoring table borders/rules.
+ * Fixes PDFs where PDF.js `item.width` or font ascent/descent under-reports the real
+ * rendered glyph extent (e.g. non-embedded Calibri / invalid widths / right overhangs),
+ * which otherwise causes truncated highlight boxes and uncovered trailing letters on edit.
+ */
+export function refineBlockInkBounds(
+  canvas: HTMLCanvasElement,
+  renderScale: number,
+  x: number,
+  y: number,
+  width: number,
+  height: number,
+  baselineY: number,
+  fontSize: number,
+  bgHex: string,
+  textHex: string,
+  leftLimit: number,
+  rightLimit: number,
+  isUnderlined: boolean
+): RefinedInkBounds {
+  const fallback: RefinedInkBounds = { x, y, width, height };
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  if (!ctx || canvas.width === 0 || canvas.height === 0 || width < 2 || fontSize < 5) {
+    return fallback;
+  }
+
+  const bg = hexToRgb(bgHex);
+  const fg = hexToRgb(textHex);
+  const fullDistSq = colorDistSq(fg.r, fg.g, fg.b, bg.r, bg.g, bg.b);
+  if (fullDistSq < 1200) return fallback;
+
+  const inkThreshSq = Math.max(450, fullDistSq * 0.14);
+  const cw = canvas.width;
+  const ch = canvas.height;
+
+  const safeLeft = Math.max(0, Math.min(x, leftLimit));
+  const safeRight = Math.min(cw / renderScale, Math.max(x + width, rightLimit));
+  const searchLeftPt = Math.max(safeLeft, x - Math.min(fontSize * 0.65, 8));
+  const maxRightExtPt = Math.max(width * 0.55, fontSize * 4.5);
+  const searchRightPt = Math.min(safeRight, x + width + maxRightExtPt);
+
+  const guardAboveTopPt = baselineY - fontSize * 1.45;
+  const guardAboveBotPt = baselineY - fontSize * 1.05;
+  const vertTopPt = baselineY - fontSize * 1.15;
+  const bodyTopPt = baselineY - fontSize * 0.90;
+  const bodyBotPt = baselineY + fontSize * 0.28;
+  const vertBotPt = baselineY + fontSize * 0.42;
+  const guardBelowTopPt = baselineY + fontSize * 0.45;
+  const guardBelowBotPt = baselineY + fontSize * 0.85;
+
+  const roiX = clamp(Math.floor(searchLeftPt * renderScale), 0, cw - 1);
+  const roiX1 = clamp(Math.ceil(searchRightPt * renderScale), roiX + 1, cw);
+  const roiY = clamp(Math.floor(guardAboveTopPt * renderScale), 0, ch - 1);
+  const roiY1 = clamp(Math.ceil(guardBelowBotPt * renderScale), roiY + 1, ch);
+  const roiW = roiX1 - roiX;
+  const roiH = roiY1 - roiY;
+  if (roiW < 4 || roiH < 4) return fallback;
+
+  let imgData: ImageData;
+  try {
+    imgData = ctx.getImageData(roiX, roiY, roiW, roiH);
+  } catch {
+    return fallback;
+  }
+
+  const d = imgData.data;
+  const toRelY = (pt: number) => clamp(Math.round(pt * renderScale) - roiY, 0, roiH - 1);
+  const gaY0 = toRelY(guardAboveTopPt);
+  const gaY1 = toRelY(guardAboveBotPt);
+  const vtY0 = toRelY(vertTopPt);
+  const bdY0 = toRelY(bodyTopPt);
+  const bdY1 = Math.max(bdY0 + 1, toRelY(bodyBotPt));
+  const vtY1 = Math.max(bdY1, toRelY(vertBotPt));
+  const gbY0 = toRelY(guardBelowTopPt);
+  const gbY1 = toRelY(guardBelowBotPt);
+  const coreTopY = toRelY(baselineY - fontSize * 0.72);
+  const coreBotY = toRelY(baselineY + fontSize * 0.12);
+
+  // 1. Detect vertical table/cell borders passing continuously through the row + guard bands
+  const isBorderCol = new Uint8Array(roiW);
+  const bodyRows = Math.max(1, bdY1 - bdY0 + 1);
+  for (let px = 0; px < roiW; px++) {
+    let bodyInk = 0;
+    for (let py = bdY0; py <= bdY1; py++) {
+      const idx = (py * roiW + px) * 4;
+      if (colorDistSq(d[idx], d[idx + 1], d[idx + 2], bg.r, bg.g, bg.b) >= inkThreshSq) {
+        bodyInk++;
+      }
+    }
+    if (bodyInk / bodyRows < 0.82) continue;
+
+    let guardInk = false;
+    for (let py = gaY0; py <= gaY1 && !guardInk; py++) {
+      const idx = (py * roiW + px) * 4;
+      if (colorDistSq(d[idx], d[idx + 1], d[idx + 2], bg.r, bg.g, bg.b) >= inkThreshSq) {
+        guardInk = true;
+      }
+    }
+    for (let py = gbY0; py <= gbY1 && !guardInk; py++) {
+      const idx = (py * roiW + px) * 4;
+      if (colorDistSq(d[idx], d[idx + 1], d[idx + 2], bg.r, bg.g, bg.b) >= inkThreshSq) {
+        guardInk = true;
+      }
+    }
+    if (guardInk) {
+      isBorderCol[px] = 1;
+      if (px > 0) isBorderCol[px - 1] = 1;
+      if (px + 1 < roiW) isBorderCol[px + 1] = 1;
+    }
+  }
+
+  // 2. Detect full-span horizontal rules outside the x-height core so cell borders never expand boxes
+  const isHorizRuleRow = new Uint8Array(roiH);
+  if (roiW >= Math.round(fontSize * 3.5 * renderScale)) {
+    for (let py = vtY0; py <= vtY1; py++) {
+      if (py >= coreTopY && py <= coreBotY) continue;
+      let rowInk = 0;
+      for (let px = 0; px < roiW; px++) {
+        const idx = (py * roiW + px) * 4;
+        if (colorDistSq(d[idx], d[idx + 1], d[idx + 2], bg.r, bg.g, bg.b) >= inkThreshSq) {
+          rowInk++;
+        }
+      }
+      if (rowInk / roiW >= 0.90) {
+        isHorizRuleRow[py] = 1;
+      }
+    }
+  }
+
+  // 3. Build horizontal ink projection inside text body band
+  const colHasInk = new Uint8Array(roiW);
+  for (let px = 0; px < roiW; px++) {
+    if (isBorderCol[px]) continue;
+    for (let py = bdY0; py <= bdY1; py++) {
+      if (isHorizRuleRow[py]) continue;
+      const idx = (py * roiW + px) * 4;
+      if (colorDistSq(d[idx], d[idx + 1], d[idx + 2], bg.r, bg.g, bg.b) >= inkThreshSq) {
+        colHasInk[px] = 1;
+        break;
+      }
+    }
+  }
+
+  const nomLeftPx = clamp(Math.floor(x * renderScale) - roiX, 0, roiW - 1);
+  const nomRightPx = clamp(Math.ceil((x + width) * renderScale) - roiX, nomLeftPx, roiW - 1);
+
+  let firstInkInside = -1;
+  let lastInkInside = -1;
+  for (let px = nomLeftPx; px <= nomRightPx; px++) {
+    if (colHasInk[px]) {
+      if (firstInkInside === -1) firstInkInside = px;
+      lastInkInside = px;
+    }
+  }
+  if (firstInkInside === -1 || lastInkInside === -1) {
+    return fallback;
+  }
+
+  // 4. Walk right from last ink inside nominal box to catch overflowing words/letters
+  const maxWordGapPx = Math.max(Math.round(fontSize * 0.78 * renderScale), Math.round(5 * renderScale));
+  let curRight = lastInkInside;
+  let gap = 0;
+  for (let px = lastInkInside + 1; px < roiW; px++) {
+    if (isBorderCol[px]) break;
+    if (colHasInk[px]) {
+      curRight = px;
+      gap = 0;
+    } else {
+      gap++;
+      if (gap > maxWordGapPx) break;
+    }
+  }
+
+  // 5. Walk left slightly from first ink inside nominal box for italic/serif left overhang
+  const maxLeftGapPx = Math.max(Math.round(fontSize * 0.35 * renderScale), 3);
+  let curLeft = firstInkInside;
+  gap = 0;
+  for (let px = firstInkInside - 1; px >= 0; px--) {
+    if (isBorderCol[px]) break;
+    if (colHasInk[px]) {
+      curLeft = px;
+      gap = 0;
+    } else {
+      gap++;
+      if (gap > maxLeftGapPx) break;
+    }
+  }
+
+  const inkLeftPt = (roiX + curLeft) / renderScale;
+  const inkRightPt = (roiX + curRight + 1) / renderScale;
+
+  let newX = x;
+  if (inkLeftPt < x) {
+    newX = Math.max(safeLeft, inkLeftPt - 0.5);
+  } else if (inkLeftPt - x > 1.5 && inkLeftPt - x < fontSize * 0.55) {
+    newX = inkLeftPt - 0.5;
+  }
+
+  let newRight = x + width;
+  if (inkRightPt > x + width) {
+    newRight = Math.min(safeRight, inkRightPt + 0.8);
+  } else if (x + width - inkRightPt > Math.max(2.5, fontSize * 0.35) && inkRightPt - newX >= width * 0.55) {
+    newRight = inkRightPt + 0.8;
+  } else {
+    newRight = Math.max(x + width, Math.min(safeRight, inkRightPt + 0.5));
+  }
+  const newWidth = Math.max(3, newRight - newX);
+
+  // 6. Measure tight vertical ink extent inside [curLeft..curRight] (accents + descenders)
+  let minInkY = roiH;
+  let maxInkY = -1;
+  for (let py = vtY0; py <= vtY1; py++) {
+    if (isHorizRuleRow[py]) continue;
+    for (let px = curLeft; px <= curRight; px++) {
+      if (isBorderCol[px]) continue;
+      const idx = (py * roiW + px) * 4;
+      if (colorDistSq(d[idx], d[idx + 1], d[idx + 2], bg.r, bg.g, bg.b) >= inkThreshSq) {
+        if (py < minInkY) minInkY = py;
+        if (py > maxInkY) maxInkY = py;
+        break;
+      }
+    }
+  }
+
+  let newY = y;
+  let newHeight = height;
+  if (maxInkY > minInkY) {
+    const inkTopPt = (roiY + minInkY) / renderScale;
+    const inkBotPt = (roiY + maxInkY + 1) / renderScale;
+    if (inkBotPt - inkTopPt >= fontSize * 0.25) {
+      newY = clamp(
+        Math.min(baselineY - fontSize * 0.78, inkTopPt - 0.7),
+        baselineY - fontSize * 1.15,
+        baselineY - fontSize * 0.60
+      );
+      let newBot = clamp(
+        Math.max(baselineY + fontSize * 0.20, inkBotPt + 0.7),
+        baselineY + fontSize * 0.16,
+        baselineY + fontSize * 0.45
+      );
+      if (isUnderlined) {
+        newBot = Math.max(newBot, y + height);
+      }
+      newHeight = Math.max(fontSize * 0.9, newBot - newY);
+    }
+  }
+
+  return { x: newX, y: newY, width: newWidth, height: newHeight };
 }

@@ -630,9 +630,9 @@ export async function exportEditedPdf({
       const { ux, uy, dx, dy } = getRotationVectors(blockRot);
       const blockPdfAngle = degrees((((rotation - blockRot) % 360) + 360) % 360);
 
-      const padX = 1.6;
-      const padTop = 1.2;
-      const padBottom = 0.6;
+      const padX = 1.5;
+      const padTop = 1.0;
+      const padBottom = 0.8;
       const covW = block.origWidth + padX * 2;
       const covH = block.origHeight + padTop + padBottom;
 

@@ -16,6 +16,8 @@ export interface DocumentFontEntry extends DocumentFontInfo {
   ascentRatio: number;
   descentRatio: number;
   fontFace: FontFace | null;
+  /** Exact CSS font stack PDF.js rendered on canvas when the font is not embedded */
+  canvasCssFont: string | null;
 }
 
 const entriesById = new Map<string, DocumentFontEntry>();
@@ -125,6 +127,7 @@ export async function registerDocumentFont(
     ascentRatio: rebuilt?.ascentRatio ?? 0.89,
     descentRatio: rebuilt?.descentRatio ?? 0.22,
     fontFace,
+    canvasCssFont: hasEmbeddedData ? null : inspected.canvasCssFont,
   };
 
   entriesById.set(id, entry);
@@ -205,7 +208,8 @@ export function getSiblingDocumentFonts(entry: DocumentFontEntry): DocumentFontE
 }
 
 /**
- * Find a matching embedded variant in the same PDF family when the user toggles Bold or Italic.
+ * Find a matching variant in the same PDF family when the user toggles Bold or Italic.
+ * Prefers embedded fonts over non-embedded system-substituted document fonts.
  */
 export function findDocumentFontVariant(
   baseFamilyName: string,
@@ -215,19 +219,19 @@ export function findDocumentFontVariant(
   if (!baseFamilyName) return undefined;
   const normBase = baseFamilyName.toLowerCase();
   let best: DocumentFontEntry | undefined;
-  let bestDist = Infinity;
+  let bestScore = Infinity;
   const targetWeight = targetBold ? 700 : 400;
 
   for (const cand of entriesById.values()) {
-    if (!cand.hasEmbeddedData) continue;
+    if (!cand.hasEmbeddedData && !cand.canvasCssFont) continue;
     if (cand.baseFamilyName.toLowerCase() !== normBase) continue;
     if (cand.italic !== targetItalic) continue;
     const isCandBold = cand.weight >= 600;
     if (isCandBold !== targetBold) continue;
 
-    const dist = Math.abs(cand.weight - targetWeight);
-    if (dist < bestDist) {
-      bestDist = dist;
+    const score = Math.abs(cand.weight - targetWeight) + (cand.hasEmbeddedData ? 0 : 1000);
+    if (score < bestScore) {
+      bestScore = score;
       best = cand;
     }
   }
@@ -243,8 +247,8 @@ export function listDocumentFontsForUi(): DocumentFontInfo[] {
   const bestByKey = new Map<string, DocumentFontEntry>();
 
   for (const entry of entriesById.values()) {
-    // Only surface fonts that either have embedded outlines OR a matched web font
-    if (!entry.hasEmbeddedData && !entry.webFontSlug) continue;
+    // Only surface fonts that have embedded outlines, a PDF.js canvas font, or a matched web font
+    if (!entry.hasEmbeddedData && !entry.canvasCssFont && !entry.webFontSlug) continue;
     const dedupKey = entry.baseFamilyName
       ? `${entry.baseFamilyName.toLowerCase()}|${entry.weight}|${entry.italic ? 1 : 0}`
       : entry.id;
@@ -273,6 +277,7 @@ export function listDocumentFontsForUi(): DocumentFontInfo[] {
 /**
  * Build the complete CSS `font-family` fallback stack for an editable text block:
  *   1) Exact embedded PDF font (plus multi-page sibling subsets, strictly unicodeRange-gated)
+ *      OR exact PDF.js canvas CSS font stack when the font was not embedded (`missingFile`)
  *   2) Exact matched Fontsource companion web font at exact numeric weight (auto-fallback on 404)
  *   3) Bundled local TTF family fallback
  */
@@ -292,6 +297,10 @@ export function buildCssFontStack(
     for (const sib of getSiblingDocumentFonts(docFont)) {
       parts.push(`'${sib.cssFamily}'`);
     }
+  } else if (docFont?.canvasCssFont) {
+    // Non-embedded PDF font: reuse the exact CSS font stack PDF.js drew on canvas
+    // so clicking a line never jumps to a different typeface.
+    parts.push(docFont.canvasCssFont);
   }
 
   const effectiveSlug = resolveEffectiveWebSlug(

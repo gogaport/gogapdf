@@ -141,9 +141,10 @@ export function getExactBaselineOffsetRatio(
   fallbackDescentRatio = 0.22,
   sampleText?: string
 ): number {
-  // Use the block's first visible glyph when available so subsetted FontFaces with
-  // narrow unicodeRange (e.g. digits-only or Cyrillic-only) measure their real font box
-  const probe = (sampleText?.replace(/\s+/g, '').slice(0, 4) || 'Hxg0');
+  // Use the block's first visible alphanumeric glyph when available so subsetted FontFaces with
+  // narrow unicodeRange (or leading punctuation/bullets) measure their real font box
+  const alphaProbe = sampleText?.match(/[A-Za-zА-Яа-яЁёÀ-ÖØ-öø-ÿ0-9]+/)?.[0]?.slice(0, 4);
+  const probe = (alphaProbe || sampleText?.replace(/\s+/g, '').slice(0, 4) || 'Hxg0');
   const cacheKey = `${cssFontFamily}|${weight}|${italic ? 1 : 0}|${lineHeight}|${probe.charCodeAt(0) || 0}`;
   const cached = baselineCache.get(cacheKey);
   if (cached !== undefined) return cached;
@@ -258,8 +259,8 @@ export function measureTextWidthInFont(
  * When a PDF font's family is ambiguous (e.g. obfuscated `CIDFont+F1`),
  * compare rendered string width against our metric-matched candidates
  * and pick the closest family + subtle letter-spacing calibration.
- * When an embedded document font is active, preserves its exact natural metrics
- * and only applies tracking if the PDF genuinely used wide/tight letter-spacing.
+ * When an embedded document font or PDF.js system font is active, measures using
+ * that exact CSS font stack so inline editing matches canvas width 1:1.
  */
 export function calibrateFontAndSpacing(
   text: string,
@@ -279,12 +280,12 @@ export function calibrateFontAndSpacing(
 
   const effectiveWeight = fontWeight ?? (bold ? 700 : 400);
   const docFont = getDocumentFont(docFontId);
-  const hasEmbedded = Boolean(docFont?.hasEmbeddedData);
+  const hasNativeCanvasFont = Boolean(docFont?.hasEmbeddedData || docFont?.canvasCssFont);
 
   let bestFamily = initialFamily;
   let bestMeasured: number;
 
-  if (hasEmbedded) {
+  if (hasNativeCanvasFont) {
     const css = getResolvedCssFontFamily(
       initialFamily,
       docFontId,
@@ -317,20 +318,22 @@ export function calibrateFontAndSpacing(
     }
   }
 
-  // Calibrate subtle letter-spacing only if width differs meaningfully (e.g. tracked titles)
-  // while keeping normal text at crisp 0 and never over-squishing glyphs.
+  // Calibrate subtle letter-spacing only if width differs meaningfully (e.g. tracked titles,
+  // justified lines, Tz horizontal scaling, or remeasured fallback fonts).
+  // Skip calibration if a non-native web font hasn't finished downloading yet so we don't bake
+  // wrong spacing calculated against the temporary fallback font.
   let letterSpacing = 0;
   const charGaps = Math.max(1, text.length - 1);
-  if (bestMeasured > 0 && text.length >= 3) {
+  if (bestMeasured > 0 && text.length >= 3 && (hasNativeCanvasFont || !webFontSlug)) {
     const ratio = targetWidth / bestMeasured;
-    const minDiff = hasEmbedded ? 0.04 : 0.03;
-    if (Math.abs(ratio - 1) > minDiff && ratio > 0.78 && ratio < 1.38) {
+    const minDiff = docFont?.hasEmbeddedData ? 0.035 : 0.025;
+    if (Math.abs(ratio - 1) > minDiff && ratio > 0.72 && ratio < 1.45) {
       const rawSpacing = (targetWidth - bestMeasured) / charGaps;
-      const maxNeg = -Math.min(0.45, fontSize * 0.035);
-      const maxPos = Math.min(2.4, fontSize * 0.18);
+      const maxNeg = -Math.min(0.6, fontSize * 0.055);
+      const maxPos = Math.min(2.6, fontSize * 0.20);
       const clamped = Math.max(maxNeg, Math.min(maxPos, rawSpacing));
       letterSpacing = Math.round(clamped * 20) / 20;
-      if (Math.abs(letterSpacing) < 0.08) letterSpacing = 0;
+      if (Math.abs(letterSpacing) < 0.06) letterSpacing = 0;
     }
   }
 

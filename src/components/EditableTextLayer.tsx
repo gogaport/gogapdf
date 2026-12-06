@@ -101,10 +101,10 @@ const TextBlockItem: React.FC<TextBlockItemProps> = React.memo(
     const { ux, uy, dx, dy } = getRotationVectors(blockRot);
     const rotTransform = blockRot !== 0 ? `rotate(${blockRot}deg)` : undefined;
 
-    // Cover rect matches pdfExporter.ts padding (tighter bottom avoids clipping close table rules)
-    const padX = 1.6;
-    const padTop = 1.2;
-    const padBottom = 0.6;
+    // Cover rect matches pdfExporter.ts padding (covers anti-aliasing halo & descenders cleanly)
+    const padX = 1.5;
+    const padTop = 1.0;
+    const padBottom = 0.8;
     const useInpaintCover = block.coverMode === 'inpaint' && Boolean(block.inpaintDataUrl);
     const coverAabb = useInpaintCover
       ? getRotatedBoxAabb(block.origX, block.origY, block.origWidth, block.origHeight, blockRot)
@@ -196,10 +196,11 @@ const TextBlockItem: React.FC<TextBlockItemProps> = React.memo(
     );
 
     // Prevent browser synthetic faux-bolding on embedded PDF outlines or exact-weight web fonts
-    // while still permitting oblique italic synthesis if a font lacks a dedicated italic face
+    // while still permitting bold/italic synthesis on system fallback fonts (`canvasCssFont`)
     const hasNativeWeight =
       Boolean(docFont?.hasEmbeddedData) ||
-      isWebFontVariantReady(effectiveWebSlug, effectiveWeight, block.italic, block.fontFamily);
+      (!docFont?.canvasCssFont &&
+        isWebFontVariantReady(effectiveWebSlug, effectiveWeight, block.italic, block.fontFamily));
 
     const ulThicknessPx = Math.max(
       1,
@@ -320,8 +321,8 @@ const TextBlockItem: React.FC<TextBlockItemProps> = React.memo(
               position: 'absolute',
               left: `${showCover ? textLeftPx : block.origX * scale}px`,
               top: `${showCover ? textTopPx : block.origY * scale}px`,
-              width: `${showCover ? estimatedWidthPx : block.origWidth * scale + 2}px`,
-              height: `${showCover ? textHeightPx : block.origHeight * scale + 2}px`,
+              width: `${showCover ? estimatedWidthPx : block.origWidth * scale}px`,
+              height: `${showCover ? textHeightPx : block.origHeight * scale}px`,
               transform: rotTransform,
               transformOrigin: rotTransform ? '0 0' : undefined,
               pointerEvents: isSelectTool ? 'auto' : 'none',

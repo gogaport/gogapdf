@@ -70,8 +70,11 @@ export const FloatingToolbar: React.FC<FloatingToolbarProps> = ({
       };
 
   const scaledTop = anchorBox.y * scale;
-  // Float cleanly above the element (using rotated AABB for vertical text)
-  const topPx = scaledTop - 58;
+  // Float cleanly above the element, flipping below if too close to top of page
+  const topPx =
+    scaledTop < 62
+      ? (anchorBox.y + anchorBox.height) * scale + 10
+      : scaledTop - 54;
 
   const pagePxWidth = pageWidth * scale;
   const estToolbarW = selectedOverlay?.kind === 'image' ? 96 : 480;

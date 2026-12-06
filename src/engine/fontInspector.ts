@@ -25,6 +25,8 @@ export interface InspectedFontStyle {
   displayName: string;
   fontObj: PdfJsFontLike | null;
   isFromCommonObjs: boolean;
+  /** Exact CSS font stack PDF.js used on canvas when the font is not embedded (`missingFile`) */
+  canvasCssFont: string | null;
 }
 
 /**
@@ -396,7 +398,7 @@ export function formatWeightLabel(weight: number, italic: boolean): string {
 }
 
 function isObfuscatedName(name: string): boolean {
-  return /^(?:cidfont|tt\d+|f\d+|g_d\d+_f\d+|font\d+|c\d+_\d+|t\d+|subset|unknown|unnamed)$/i.test(
+  return /^(?:cidfont|tt\d+|f\d+|g_d\d+_f\d+|font\d+|c\d+_\d+|t\d+|subset|unknown|unnamed|invalid[\s_-]?pdf[\s_-]?js[\s_-]?font)/i.test(
     name.trim()
   );
 }
@@ -450,6 +452,15 @@ export function inspectPdfJsFont(
     weightExplicit = true;
   } else if (ot?.weightClass === 400) {
     exactWeight = 400;
+    weightExplicit = true;
+  } else if (
+    fontObj?.missingFile &&
+    fontObj.bold === false &&
+    (!fontObj.systemFontInfo?.style?.weight ||
+      fontObj.systemFontInfo.style.weight === 'normal')
+  ) {
+    exactWeight = 400;
+    weightExplicit = true;
   }
 
   const isBoldExplicit = exactWeight >= 600;
@@ -479,6 +490,7 @@ export function inspectPdfJsFont(
 
   let baseFamilyName = '';
   for (const cand of nameCandidates) {
+    if (isObfuscatedName(cand)) continue;
     const cleaned = extractBaseFamilyName(cand);
     if (cleaned.length >= 2 && !isObfuscatedName(cleaned)) {
       baseFamilyName = cleaned;
@@ -500,6 +512,20 @@ export function inspectPdfJsFont(
     weightExplicit = false;
   }
 
+  // Exact CSS font stack PDF.js used to draw this font on canvas when no embedded binary exists
+  // (e.g. non-embedded Calibri -> `"Calibri",g_d0_s1,sans-serif`). Reusing it on screen prevents
+  // jarring font swaps when clicking non-embedded text lines.
+  let canvasCssFont: string | null = null;
+  if (fontObj && (fontObj.missingFile || fontObj.isInvalidPDFjsFont)) {
+    if (fontObj.systemFontInfo?.css) {
+      canvasCssFont = fontObj.systemFontInfo.css;
+    } else if (fontObj.fallbackName) {
+      canvasCssFont = baseFamilyName
+        ? `"${baseFamilyName}", ${fontObj.fallbackName}`
+        : fontObj.fallbackName;
+    }
+  }
+
   return {
     family,
     familyConfidence: confidence,
@@ -512,6 +538,7 @@ export function inspectPdfJsFont(
     displayName,
     fontObj,
     isFromCommonObjs,
+    canvasCssFont,
   };
 }
 
