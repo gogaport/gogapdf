@@ -312,13 +312,13 @@ export const FloatingToolbar: React.FC<FloatingToolbarProps> = ({
         style={containerStyle}
         onMouseDown={keepFocus}
         onClick={(e) => e.stopPropagation()}
-        className="absolute z-40 flex items-center gap-1 px-1.5 py-1 rounded-lg bg-[#fafaf9] dark:bg-[#1c1c1b] border border-neutral-200 dark:border-neutral-700/80 shadow-[0_4px_16px_rgba(0,0,0,0.12)] text-neutral-700 dark:text-neutral-200 whitespace-nowrap"
+        className="absolute z-40 flex items-center gap-1 px-1.5 py-1 rounded-lg bg-white dark:bg-[#18181c] border border-zinc-200 dark:border-[#27272a] shadow-[0_4px_16px_rgba(0,0,0,0.12)] dark:shadow-[0_6px_20px_rgba(0,0,0,0.45)] text-zinc-700 dark:text-[#fafafa] whitespace-nowrap"
       >
         {/* Font family (Document embedded fonts first, then standard bundled fonts) */}
         <select
           value={selectValue}
           onChange={(e) => handleBlockFontChange(e.target.value)}
-          className="h-7 max-w-[160px] px-1.5 rounded bg-neutral-200/60 dark:bg-neutral-800 text-xs font-medium outline-none cursor-pointer truncate"
+          className="h-7 max-w-[160px] px-1.5 rounded bg-zinc-100 dark:bg-[#121215] dark:border dark:border-[#27272a] text-xs font-medium outline-none cursor-pointer truncate"
         >
           {renderFontOptions(extraDocOption, activeWeight, b.italic)}
         </select>
@@ -326,7 +326,7 @@ export const FloatingToolbar: React.FC<FloatingToolbarProps> = ({
         {/* Font size */}
         <div
           title={t.fontSize}
-          className="flex items-center rounded bg-neutral-200/60 dark:bg-neutral-800 h-7 px-0.5"
+          className="flex items-center rounded bg-zinc-100 dark:bg-[#121215] dark:border dark:border-[#27272a] h-7 px-0.5"
         >
           <button
             type="button"
@@ -338,7 +338,7 @@ export const FloatingToolbar: React.FC<FloatingToolbarProps> = ({
                 true
               )
             }
-            className="p-1 hover:text-neutral-950 dark:hover:text-white cursor-pointer"
+            className="p-1 hover:text-zinc-950 dark:hover:text-white cursor-pointer"
           >
             <Minus className="w-3 h-3" />
           </button>
@@ -355,7 +355,7 @@ export const FloatingToolbar: React.FC<FloatingToolbarProps> = ({
                 true
               )
             }
-            className="p-1 hover:text-neutral-950 dark:hover:text-white cursor-pointer"
+            className="p-1 hover:text-zinc-950 dark:hover:text-white cursor-pointer"
           >
             <Plus className="w-3 h-3" />
           </button>
@@ -368,8 +368,8 @@ export const FloatingToolbar: React.FC<FloatingToolbarProps> = ({
           onClick={() => handleBlockStyleToggle(!b.bold, b.italic)}
           className={`w-7 h-7 rounded flex items-center justify-center cursor-pointer transition-colors ${
             b.bold
-              ? 'bg-neutral-900 text-white dark:bg-neutral-100 dark:text-neutral-900'
-              : 'hover:bg-neutral-200/60 dark:hover:bg-neutral-800'
+              ? 'bg-zinc-900 text-white dark:bg-[#27272a] dark:text-[#fafafa] dark:ring-1 dark:ring-[#3f3f46]'
+              : 'hover:bg-zinc-200/60 dark:hover:bg-[#27272a]/70'
           }`}
         >
           <Bold className="w-3.5 h-3.5" />
@@ -381,8 +381,8 @@ export const FloatingToolbar: React.FC<FloatingToolbarProps> = ({
           onClick={() => handleBlockStyleToggle(b.bold, !b.italic)}
           className={`w-7 h-7 rounded flex items-center justify-center cursor-pointer transition-colors ${
             b.italic
-              ? 'bg-neutral-900 text-white dark:bg-neutral-100 dark:text-neutral-900'
-              : 'hover:bg-neutral-200/60 dark:hover:bg-neutral-800'
+              ? 'bg-zinc-900 text-white dark:bg-[#27272a] dark:text-[#fafafa] dark:ring-1 dark:ring-[#3f3f46]'
+              : 'hover:bg-zinc-200/60 dark:hover:bg-[#27272a]/70'
           }`}
         >
           <Italic className="w-3.5 h-3.5" />
@@ -396,8 +396,8 @@ export const FloatingToolbar: React.FC<FloatingToolbarProps> = ({
           }
           className={`w-7 h-7 rounded flex items-center justify-center cursor-pointer transition-colors ${
             b.underline
-              ? 'bg-neutral-900 text-white dark:bg-neutral-100 dark:text-neutral-900'
-              : 'hover:bg-neutral-200/60 dark:hover:bg-neutral-800'
+              ? 'bg-zinc-900 text-white dark:bg-[#27272a] dark:text-[#fafafa] dark:ring-1 dark:ring-[#3f3f46]'
+              : 'hover:bg-zinc-200/60 dark:hover:bg-[#27272a]/70'
           }`}
         >
           <Underline className="w-3.5 h-3.5" />
@@ -406,10 +406,10 @@ export const FloatingToolbar: React.FC<FloatingToolbarProps> = ({
         {/* Text Color */}
         <label
           title={t.textColor}
-          className="relative w-7 h-7 rounded hover:bg-neutral-200/60 dark:hover:bg-neutral-800 flex items-center justify-center cursor-pointer"
+          className="relative w-7 h-7 rounded hover:bg-zinc-200/60 dark:hover:bg-[#27272a]/70 flex items-center justify-center cursor-pointer"
         >
           <span
-            className="w-3.5 h-3.5 rounded-full border border-neutral-300 dark:border-neutral-600"
+            className="w-3.5 h-3.5 rounded-full border border-zinc-300 dark:border-[#3f3f46]"
             style={{ backgroundColor: b.color }}
           />
           <input
@@ -422,7 +422,7 @@ export const FloatingToolbar: React.FC<FloatingToolbarProps> = ({
           />
         </label>
 
-        <div className="h-4 w-px bg-neutral-200 dark:bg-neutral-700 mx-0.5" />
+        <div className="h-4 w-px bg-zinc-200 dark:bg-[#27272a] mx-0.5" />
 
         {/* Background cover mode */}
         <select
@@ -436,7 +436,7 @@ export const FloatingToolbar: React.FC<FloatingToolbarProps> = ({
               true
             )
           }
-          className="h-7 px-1.5 rounded bg-neutral-200/60 dark:bg-neutral-800 text-[11px] font-medium outline-none cursor-pointer"
+          className="h-7 px-1.5 rounded bg-zinc-100 dark:bg-[#121215] dark:border dark:border-[#27272a] text-[11px] font-medium outline-none cursor-pointer"
         >
           <option value="auto-solid">{t.bgAuto}</option>
           <option value="inpaint">{t.bgInpaint}</option>
@@ -445,9 +445,9 @@ export const FloatingToolbar: React.FC<FloatingToolbarProps> = ({
         </select>
 
         {b.coverMode === 'custom' && (
-          <label className="relative w-7 h-7 rounded hover:bg-neutral-200/60 dark:hover:bg-neutral-800 flex items-center justify-center cursor-pointer">
+          <label className="relative w-7 h-7 rounded hover:bg-zinc-200/60 dark:hover:bg-[#27272a]/70 flex items-center justify-center cursor-pointer">
             <span
-              className="w-3.5 h-3.5 rounded-[3px] border border-neutral-300 dark:border-neutral-600"
+              className="w-3.5 h-3.5 rounded-[3px] border border-zinc-300 dark:border-[#3f3f46]"
               style={{ backgroundColor: b.coverColor }}
             />
             <input
@@ -471,7 +471,7 @@ export const FloatingToolbar: React.FC<FloatingToolbarProps> = ({
             type="button"
             title={t.resetBlock}
             onClick={() => resetTextBlock(pageIndex, b.id)}
-            className="w-7 h-7 rounded hover:bg-neutral-200/60 dark:hover:bg-neutral-800 flex items-center justify-center text-neutral-500 hover:text-neutral-900 dark:hover:text-neutral-100 cursor-pointer"
+            className="w-7 h-7 rounded hover:bg-zinc-200/60 dark:hover:bg-[#27272a]/70 flex items-center justify-center text-zinc-500 dark:text-[#a1a1aa] hover:text-zinc-900 dark:hover:text-white cursor-pointer"
           >
             <RotateCcw className="w-3.5 h-3.5" />
           </button>
@@ -481,7 +481,7 @@ export const FloatingToolbar: React.FC<FloatingToolbarProps> = ({
           type="button"
           title={t.deleteBlock}
           onClick={() => deleteTextBlock(pageIndex, b.id)}
-          className="w-7 h-7 rounded hover:bg-red-50 dark:hover:bg-red-950/50 flex items-center justify-center text-neutral-500 hover:text-red-600 cursor-pointer"
+          className="w-7 h-7 rounded hover:bg-red-50 dark:hover:bg-red-950/50 flex items-center justify-center text-zinc-500 dark:text-[#a1a1aa] hover:text-red-600 dark:hover:text-red-400 cursor-pointer"
         >
           <Trash2 className="w-3.5 h-3.5" />
         </button>
@@ -610,17 +610,17 @@ export const FloatingToolbar: React.FC<FloatingToolbarProps> = ({
         style={containerStyle}
         onMouseDown={keepFocus}
         onClick={(e) => e.stopPropagation()}
-        className="absolute z-40 flex items-center gap-1 px-1.5 py-1 rounded-lg bg-[#fafaf9] dark:bg-[#1c1c1b] border border-neutral-200 dark:border-neutral-700/80 shadow-[0_4px_16px_rgba(0,0,0,0.12)] text-neutral-700 dark:text-neutral-200 whitespace-nowrap"
+        className="absolute z-40 flex items-center gap-1 px-1.5 py-1 rounded-lg bg-white dark:bg-[#18181c] border border-zinc-200 dark:border-[#27272a] shadow-[0_4px_16px_rgba(0,0,0,0.12)] dark:shadow-[0_6px_20px_rgba(0,0,0,0.45)] text-zinc-700 dark:text-[#fafafa] whitespace-nowrap"
       >
         <select
           value={selectValue}
           onChange={(e) => handleOverlayFontChange(e.target.value)}
-          className="h-7 max-w-[160px] px-1.5 rounded bg-neutral-200/60 dark:bg-neutral-800 text-xs font-medium outline-none cursor-pointer truncate"
+          className="h-7 max-w-[160px] px-1.5 rounded bg-zinc-100 dark:bg-[#121215] dark:border dark:border-[#27272a] text-xs font-medium outline-none cursor-pointer truncate"
         >
           {renderFontOptions(extraDocOption, activeWeight, o.italic)}
         </select>
 
-        <div className="flex items-center rounded bg-neutral-200/60 dark:bg-neutral-800 h-7 px-0.5">
+        <div className="flex items-center rounded bg-zinc-100 dark:bg-[#121215] dark:border dark:border-[#27272a] h-7 px-0.5">
           <button
             type="button"
             onClick={() =>
@@ -631,7 +631,7 @@ export const FloatingToolbar: React.FC<FloatingToolbarProps> = ({
                 true
               )
             }
-            className="p-1 hover:text-neutral-950 dark:hover:text-white cursor-pointer"
+            className="p-1 hover:text-zinc-950 dark:hover:text-white cursor-pointer"
           >
             <Minus className="w-3 h-3" />
           </button>
@@ -648,7 +648,7 @@ export const FloatingToolbar: React.FC<FloatingToolbarProps> = ({
                 true
               )
             }
-            className="p-1 hover:text-neutral-950 dark:hover:text-white cursor-pointer"
+            className="p-1 hover:text-zinc-950 dark:hover:text-white cursor-pointer"
           >
             <Plus className="w-3 h-3" />
           </button>
@@ -660,8 +660,8 @@ export const FloatingToolbar: React.FC<FloatingToolbarProps> = ({
           onClick={() => handleOverlayStyleToggle(!o.bold, o.italic)}
           className={`w-7 h-7 rounded flex items-center justify-center cursor-pointer transition-colors ${
             o.bold
-              ? 'bg-neutral-900 text-white dark:bg-neutral-100 dark:text-neutral-900'
-              : 'hover:bg-neutral-200/60 dark:hover:bg-neutral-800'
+              ? 'bg-zinc-900 text-white dark:bg-[#27272a] dark:text-[#fafafa] dark:ring-1 dark:ring-[#3f3f46]'
+              : 'hover:bg-zinc-200/60 dark:hover:bg-[#27272a]/70'
           }`}
         >
           <Bold className="w-3.5 h-3.5" />
@@ -673,8 +673,8 @@ export const FloatingToolbar: React.FC<FloatingToolbarProps> = ({
           onClick={() => handleOverlayStyleToggle(o.bold, !o.italic)}
           className={`w-7 h-7 rounded flex items-center justify-center cursor-pointer transition-colors ${
             o.italic
-              ? 'bg-neutral-900 text-white dark:bg-neutral-100 dark:text-neutral-900'
-              : 'hover:bg-neutral-200/60 dark:hover:bg-neutral-800'
+              ? 'bg-zinc-900 text-white dark:bg-[#27272a] dark:text-[#fafafa] dark:ring-1 dark:ring-[#3f3f46]'
+              : 'hover:bg-zinc-200/60 dark:hover:bg-[#27272a]/70'
           }`}
         >
           <Italic className="w-3.5 h-3.5" />
@@ -688,8 +688,8 @@ export const FloatingToolbar: React.FC<FloatingToolbarProps> = ({
           }
           className={`w-7 h-7 rounded flex items-center justify-center cursor-pointer transition-colors ${
             o.underline
-              ? 'bg-neutral-900 text-white dark:bg-neutral-100 dark:text-neutral-900'
-              : 'hover:bg-neutral-200/60 dark:hover:bg-neutral-800'
+              ? 'bg-zinc-900 text-white dark:bg-[#27272a] dark:text-[#fafafa] dark:ring-1 dark:ring-[#3f3f46]'
+              : 'hover:bg-zinc-200/60 dark:hover:bg-[#27272a]/70'
           }`}
         >
           <Underline className="w-3.5 h-3.5" />
@@ -697,10 +697,10 @@ export const FloatingToolbar: React.FC<FloatingToolbarProps> = ({
 
         <label
           title={t.textColor}
-          className="relative w-7 h-7 rounded hover:bg-neutral-200/60 dark:hover:bg-neutral-800 flex items-center justify-center cursor-pointer"
+          className="relative w-7 h-7 rounded hover:bg-zinc-200/60 dark:hover:bg-[#27272a]/70 flex items-center justify-center cursor-pointer"
         >
           <span
-            className="w-3.5 h-3.5 rounded-full border border-neutral-300 dark:border-neutral-600"
+            className="w-3.5 h-3.5 rounded-full border border-zinc-300 dark:border-[#3f3f46]"
             style={{ backgroundColor: o.color }}
           />
           <input
@@ -725,17 +725,17 @@ export const FloatingToolbar: React.FC<FloatingToolbarProps> = ({
           }
           className={`px-2 h-7 rounded text-[11px] font-medium cursor-pointer ${
             o.bgColor
-              ? 'bg-neutral-200 dark:bg-neutral-700 text-neutral-900 dark:text-neutral-100'
-              : 'hover:bg-neutral-200/60 dark:hover:bg-neutral-800 text-neutral-500'
+              ? 'bg-zinc-200 dark:bg-[#27272a] text-zinc-900 dark:text-[#fafafa]'
+              : 'hover:bg-zinc-200/60 dark:hover:bg-[#27272a]/70 text-zinc-500 dark:text-[#a1a1aa]'
           }`}
         >
           {o.bgColor ? t.fillBackground : t.noBg}
         </button>
 
         {o.bgColor && (
-          <label className="relative w-7 h-7 rounded hover:bg-neutral-200/60 dark:hover:bg-neutral-800 flex items-center justify-center cursor-pointer">
+          <label className="relative w-7 h-7 rounded hover:bg-zinc-200/60 dark:hover:bg-[#27272a]/70 flex items-center justify-center cursor-pointer">
             <span
-              className="w-3.5 h-3.5 rounded-[3px] border border-neutral-300 dark:border-neutral-600"
+              className="w-3.5 h-3.5 rounded-[3px] border border-zinc-300 dark:border-[#3f3f46]"
               style={{ backgroundColor: o.bgColor }}
             />
             <input
@@ -753,7 +753,7 @@ export const FloatingToolbar: React.FC<FloatingToolbarProps> = ({
           type="button"
           title={t.deleteBlock}
           onClick={() => deleteOverlay(pageIndex, o.id)}
-          className="w-7 h-7 rounded hover:bg-red-50 dark:hover:bg-red-950/50 flex items-center justify-center text-neutral-500 hover:text-red-600 cursor-pointer"
+          className="w-7 h-7 rounded hover:bg-red-50 dark:hover:bg-red-950/50 flex items-center justify-center text-zinc-500 dark:text-[#a1a1aa] hover:text-red-600 dark:hover:text-red-400 cursor-pointer"
         >
           <Trash2 className="w-3.5 h-3.5" />
         </button>
@@ -768,14 +768,14 @@ export const FloatingToolbar: React.FC<FloatingToolbarProps> = ({
         style={containerStyle}
         onMouseDown={keepFocus}
         onClick={(e) => e.stopPropagation()}
-        className="absolute z-40 flex items-center gap-1.5 px-2 py-1 rounded-lg bg-[#fafaf9] dark:bg-[#1c1c1b] border border-neutral-200 dark:border-neutral-700/80 shadow-[0_4px_16px_rgba(0,0,0,0.12)] text-neutral-700 dark:text-neutral-200 whitespace-nowrap"
+        className="absolute z-40 flex items-center gap-1.5 px-2 py-1 rounded-lg bg-white dark:bg-[#18181c] border border-zinc-200 dark:border-[#27272a] shadow-[0_4px_16px_rgba(0,0,0,0.12)] dark:shadow-[0_6px_20px_rgba(0,0,0,0.45)] text-zinc-700 dark:text-[#fafafa] whitespace-nowrap"
       >
         <label
           title={t.whiteoutColor}
-          className="relative flex items-center gap-1.5 px-1.5 h-7 rounded hover:bg-neutral-200/60 dark:hover:bg-neutral-800 cursor-pointer text-xs font-medium"
+          className="relative flex items-center gap-1.5 px-1.5 h-7 rounded hover:bg-zinc-200/60 dark:hover:bg-[#27272a]/70 cursor-pointer text-xs font-medium"
         >
           <span
-            className="w-3.5 h-3.5 rounded-[3px] border border-neutral-300 dark:border-neutral-600"
+            className="w-3.5 h-3.5 rounded-[3px] border border-zinc-300 dark:border-[#3f3f46]"
             style={{ backgroundColor: o.color }}
           />
           <span>{t.whiteoutColor}</span>
@@ -805,7 +805,7 @@ export const FloatingToolbar: React.FC<FloatingToolbarProps> = ({
             );
             updateOverlay(pageIndex, o.id, { color: autoHex }, true);
           }}
-          className="inline-flex items-center gap-1 px-2 h-7 rounded bg-neutral-200/60 dark:bg-neutral-800 hover:bg-neutral-200 dark:hover:bg-neutral-700 text-xs font-medium cursor-pointer"
+          className="inline-flex items-center gap-1 px-2 h-7 rounded bg-zinc-100 dark:bg-[#27272a] hover:bg-zinc-200 dark:hover:bg-[#3f3f46] text-xs font-medium cursor-pointer"
         >
           <Pipette className="w-3.5 h-3.5" />
           <span>{t.whiteoutAuto}</span>
@@ -815,7 +815,7 @@ export const FloatingToolbar: React.FC<FloatingToolbarProps> = ({
           type="button"
           title={t.deleteBlock}
           onClick={() => deleteOverlay(pageIndex, o.id)}
-          className="w-7 h-7 rounded hover:bg-red-50 dark:hover:bg-red-950/50 flex items-center justify-center text-neutral-500 hover:text-red-600 cursor-pointer"
+          className="w-7 h-7 rounded hover:bg-red-50 dark:hover:bg-red-950/50 flex items-center justify-center text-zinc-500 dark:text-[#a1a1aa] hover:text-red-600 dark:hover:text-red-400 cursor-pointer"
         >
           <Trash2 className="w-3.5 h-3.5" />
         </button>
@@ -828,13 +828,13 @@ export const FloatingToolbar: React.FC<FloatingToolbarProps> = ({
       style={containerStyle}
       onMouseDown={keepFocus}
       onClick={(e) => e.stopPropagation()}
-      className="absolute z-40 flex items-center gap-1 px-1.5 py-1 rounded-lg bg-[#fafaf9] dark:bg-[#1c1c1b] border border-neutral-200 dark:border-neutral-700/80 shadow-[0_4px_16px_rgba(0,0,0,0.12)] text-neutral-700 dark:text-neutral-200"
+      className="absolute z-40 flex items-center gap-1 px-1.5 py-1 rounded-lg bg-white dark:bg-[#18181c] border border-zinc-200 dark:border-[#27272a] shadow-[0_4px_16px_rgba(0,0,0,0.12)] dark:shadow-[0_6px_20px_rgba(0,0,0,0.45)] text-zinc-700 dark:text-[#fafafa]"
     >
       <button
         type="button"
         title={t.deleteBlock}
         onClick={() => deleteOverlay(pageIndex, selectedOverlay.id)}
-        className="inline-flex items-center gap-1.5 px-2 h-7 rounded hover:bg-red-50 dark:hover:bg-red-950/50 text-xs font-medium text-neutral-600 dark:text-neutral-300 hover:text-red-600 cursor-pointer"
+        className="inline-flex items-center gap-1.5 px-2 h-7 rounded hover:bg-red-50 dark:hover:bg-red-950/50 text-xs font-medium text-zinc-600 dark:text-[#a1a1aa] hover:text-red-600 dark:hover:text-red-400 cursor-pointer"
       >
         <Trash2 className="w-3.5 h-3.5" />
         <span>{t.deleteBlock}</span>

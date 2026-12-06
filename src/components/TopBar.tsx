@@ -78,8 +78,8 @@ export const TopBar: React.FC<TopBarProps> = ({
         onClick={onClick ?? (() => setTool(id))}
         className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-[5px] text-xs font-medium transition-colors cursor-pointer ${
           active
-            ? 'bg-white dark:bg-neutral-700 text-neutral-950 dark:text-neutral-50 shadow-2xs ring-1 ring-black/8 dark:ring-white/10'
-            : 'text-neutral-600 dark:text-neutral-400 hover:text-neutral-900 dark:hover:text-neutral-100 hover:bg-neutral-200/60 dark:hover:bg-neutral-800'
+            ? 'bg-white dark:bg-[#27272a] text-zinc-950 dark:text-[#fafafa] shadow-2xs ring-1 ring-black/8 dark:ring-[#3f3f46]'
+            : 'text-zinc-600 dark:text-[#a1a1aa] hover:text-zinc-900 dark:hover:text-white hover:bg-zinc-200/60 dark:hover:bg-[#18181c]'
         }`}
       >
         {icon}
@@ -89,7 +89,7 @@ export const TopBar: React.FC<TopBarProps> = ({
   };
 
   return (
-    <header className="h-12 shrink-0 border-b border-neutral-200 dark:border-neutral-800 bg-[#fafaf9] dark:bg-[#171716] px-3 flex items-center justify-between gap-2 z-30 select-none">
+    <header className="h-12 shrink-0 border-b border-zinc-200 dark:border-[#27272a] bg-white dark:bg-[#121215] px-3 flex items-center justify-between gap-2 z-30 select-none">
       {/* Left: Brand, Sidebar toggle, Filename */}
       <div className="flex items-center gap-2 min-w-0">
         <button
@@ -101,14 +101,14 @@ export const TopBar: React.FC<TopBarProps> = ({
           <img
             src="./favicon.svg"
             alt=""
-            className="w-5 h-5 rounded-[4px] ring-1 ring-black/10 dark:ring-white/15"
+            className="w-5 h-5 rounded-[4px] ring-1 ring-black/10 dark:ring-[#27272a]"
           />
           <span className="font-semibold text-sm tracking-tight hidden sm:inline">
             {t.appName}
           </span>
         </button>
 
-        <div className="h-4 w-px bg-neutral-200 dark:bg-neutral-800 hidden sm:block" />
+        <div className="h-4 w-px bg-zinc-200 dark:bg-[#27272a] hidden sm:block" />
 
         <button
           type="button"
@@ -117,8 +117,8 @@ export const TopBar: React.FC<TopBarProps> = ({
           aria-label={t.toggleSidebar}
           className={`p-1.5 rounded-md transition-colors cursor-pointer shrink-0 ${
             sidebarOpen
-              ? 'bg-neutral-200/75 dark:bg-neutral-800 text-neutral-900 dark:text-neutral-100'
-              : 'text-neutral-500 hover:bg-neutral-200/50 dark:hover:bg-neutral-800/70'
+              ? 'bg-zinc-200/75 dark:bg-[#27272a] text-zinc-900 dark:text-[#fafafa]'
+              : 'text-zinc-500 dark:text-[#a1a1aa] hover:bg-zinc-200/50 dark:hover:bg-[#18181c] dark:hover:text-white'
           }`}
         >
           <PanelLeft className="w-4 h-4" />
@@ -126,13 +126,13 @@ export const TopBar: React.FC<TopBarProps> = ({
 
         <div className="hidden md:flex items-center gap-2 min-w-0">
           <span
-            className="text-xs font-medium text-neutral-700 dark:text-neutral-300 truncate max-w-[180px]"
+            className="text-xs font-medium text-zinc-700 dark:text-[#a1a1aa] truncate max-w-[180px]"
             title={fileName ?? ''}
           >
             {fileName}
           </span>
           {editsCount > 0 && (
-            <span className="text-[11px] font-mono tabular-nums text-neutral-400 dark:text-neutral-500 shrink-0">
+            <span className="text-[11px] font-mono tabular-nums text-zinc-400 dark:text-[#71717a] shrink-0">
               · {t.editsCount(editsCount)}
             </span>
           )}
@@ -140,7 +140,7 @@ export const TopBar: React.FC<TopBarProps> = ({
       </div>
 
       {/* Center: Primary Editing Tools */}
-      <div className="flex items-center gap-0.5 bg-neutral-200/60 dark:bg-neutral-900 border border-neutral-200/90 dark:border-neutral-800 rounded-lg p-0.5">
+      <div className="flex items-center gap-0.5 bg-zinc-100 dark:bg-[#09090b] border border-zinc-200 dark:border-[#27272a] rounded-lg p-0.5">
         {toolBtn('select', <MousePointer2 className="w-3.5 h-3.5" />, t.toolSelect, t.toolSelectShort, 'V')}
         {toolBtn('text', <Type className="w-3.5 h-3.5" />, t.toolText, t.toolTextShort, 'T')}
         {toolBtn('whiteout', <Eraser className="w-3.5 h-3.5" />, t.toolWhiteout, t.toolWhiteoutShort, 'W')}
@@ -163,17 +163,17 @@ export const TopBar: React.FC<TopBarProps> = ({
           }}
         />
 
-        <div className="h-4 w-px bg-neutral-300/80 dark:bg-neutral-700 mx-1" />
+        <div className="h-4 w-px bg-zinc-300/80 dark:bg-[#27272a] mx-1" />
 
         <button
           type="button"
           disabled={ocrState.running}
           onClick={onRunOcrActivePage}
           title={t.toolOcr}
-          className="inline-flex items-center gap-1.5 px-2 py-1 rounded-[5px] text-xs font-medium text-neutral-700 dark:text-neutral-300 hover:bg-neutral-200/70 dark:hover:bg-neutral-800 transition-colors cursor-pointer disabled:opacity-50"
+          className="inline-flex items-center gap-1.5 px-2 py-1 rounded-[5px] text-xs font-medium text-zinc-700 dark:text-[#a1a1aa] hover:bg-zinc-200/70 dark:hover:bg-[#18181c] dark:hover:text-white transition-colors cursor-pointer disabled:opacity-50"
         >
           {ocrState.running ? (
-            <span className="w-3.5 h-3.5 border-2 border-neutral-500 border-t-transparent rounded-full animate-spin" />
+            <span className="w-3.5 h-3.5 border-2 border-zinc-500 dark:border-[#a1a1aa] border-t-transparent rounded-full animate-spin" />
           ) : (
             <ScanText className="w-3.5 h-3.5" />
           )}
@@ -191,8 +191,8 @@ export const TopBar: React.FC<TopBarProps> = ({
           aria-label={t.highlightText}
           className={`p-1.5 rounded-[5px] transition-colors cursor-pointer ${
             showTextHints
-              ? 'bg-white dark:bg-neutral-700 text-neutral-900 dark:text-neutral-100 shadow-2xs ring-1 ring-black/8 dark:ring-white/10'
-              : 'text-neutral-400 hover:text-neutral-700 dark:hover:text-neutral-200'
+              ? 'bg-white dark:bg-[#27272a] text-zinc-900 dark:text-[#fafafa] shadow-2xs ring-1 ring-black/8 dark:ring-[#3f3f46]'
+              : 'text-zinc-400 dark:text-[#71717a] hover:text-zinc-700 dark:hover:text-white'
           }`}
         >
           {showTextHints ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5" />}
@@ -208,7 +208,7 @@ export const TopBar: React.FC<TopBarProps> = ({
             onClick={undo}
             title={`${t.undo} (Ctrl+Z)`}
             aria-label={t.undo}
-            className="p-1.5 rounded-md text-neutral-600 dark:text-neutral-300 hover:bg-neutral-200/60 dark:hover:bg-neutral-800 disabled:opacity-30 cursor-pointer disabled:cursor-default transition-colors"
+            className="p-1.5 rounded-md text-zinc-600 dark:text-[#a1a1aa] hover:bg-zinc-200/60 dark:hover:bg-[#18181c] dark:hover:text-white disabled:opacity-30 cursor-pointer disabled:cursor-default transition-colors"
           >
             <Undo2 className="w-3.5 h-3.5" />
           </button>
@@ -218,19 +218,19 @@ export const TopBar: React.FC<TopBarProps> = ({
             onClick={redo}
             title={`${t.redo} (Ctrl+Shift+Z)`}
             aria-label={t.redo}
-            className="p-1.5 rounded-md text-neutral-600 dark:text-neutral-300 hover:bg-neutral-200/60 dark:hover:bg-neutral-800 disabled:opacity-30 cursor-pointer disabled:cursor-default transition-colors"
+            className="p-1.5 rounded-md text-zinc-600 dark:text-[#a1a1aa] hover:bg-zinc-200/60 dark:hover:bg-[#18181c] dark:hover:text-white disabled:opacity-30 cursor-pointer disabled:cursor-default transition-colors"
           >
             <Redo2 className="w-3.5 h-3.5" />
           </button>
         </div>
 
-        <div className="hidden lg:flex items-center gap-0.5 rounded-md border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 px-1 py-0.5">
+        <div className="hidden lg:flex items-center gap-0.5 rounded-md border border-zinc-200 dark:border-[#27272a] bg-white dark:bg-white/[0.03] px-1 py-0.5">
           <button
             type="button"
             onClick={() => setZoom(zoom - 0.15)}
             title={t.zoomOut}
             aria-label={t.zoomOut}
-            className="p-1 rounded text-neutral-500 hover:text-neutral-900 dark:hover:text-neutral-100 cursor-pointer"
+            className="p-1 rounded text-zinc-500 dark:text-[#a1a1aa] hover:text-zinc-900 dark:hover:text-white cursor-pointer"
           >
             <ZoomOut className="w-3.5 h-3.5" />
           </button>
@@ -238,7 +238,7 @@ export const TopBar: React.FC<TopBarProps> = ({
             type="button"
             onClick={onFitWidth}
             title={t.zoomFit}
-            className="px-1.5 text-[11px] font-mono tabular-nums text-neutral-700 dark:text-neutral-300 hover:text-neutral-950 dark:hover:text-white cursor-pointer"
+            className="px-1.5 text-[11px] font-mono tabular-nums text-zinc-700 dark:text-[#fafafa] hover:text-zinc-950 dark:hover:text-white cursor-pointer"
           >
             {Math.round(zoom * 100)}%
           </button>
@@ -247,7 +247,7 @@ export const TopBar: React.FC<TopBarProps> = ({
             onClick={() => setZoom(zoom + 0.15)}
             title={t.zoomIn}
             aria-label={t.zoomIn}
-            className="p-1 rounded text-neutral-500 hover:text-neutral-900 dark:hover:text-neutral-100 cursor-pointer"
+            className="p-1 rounded text-zinc-500 dark:text-[#a1a1aa] hover:text-zinc-900 dark:hover:text-white cursor-pointer"
           >
             <ZoomIn className="w-3.5 h-3.5" />
           </button>
@@ -256,7 +256,7 @@ export const TopBar: React.FC<TopBarProps> = ({
         <button
           type="button"
           onClick={() => setLocale(locale === 'ru' ? 'en' : 'ru')}
-          className="px-2 py-1 rounded-md border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 text-[11px] font-medium text-neutral-600 dark:text-neutral-300 hover:bg-neutral-100 dark:hover:bg-neutral-800 cursor-pointer uppercase"
+          className="px-2 py-1 rounded-md border border-zinc-200 dark:border-[#27272a] bg-white dark:bg-white/[0.03] text-[11px] font-medium text-zinc-600 dark:text-[#a1a1aa] hover:bg-zinc-100 dark:hover:bg-[#18181c] dark:hover:border-[#3f3f46] dark:hover:text-white transition-colors cursor-pointer uppercase"
         >
           {locale}
         </button>
@@ -266,7 +266,7 @@ export const TopBar: React.FC<TopBarProps> = ({
           onClick={toggleTheme}
           title={theme === 'dark' ? t.themeLight : t.themeDark}
           aria-label={theme === 'dark' ? t.themeLight : t.themeDark}
-          className="p-1.5 rounded-md border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 text-neutral-600 dark:text-neutral-300 hover:bg-neutral-100 dark:hover:bg-neutral-800 cursor-pointer"
+          className="p-1.5 rounded-md border border-zinc-200 dark:border-[#27272a] bg-white dark:bg-white/[0.03] text-zinc-600 dark:text-[#a1a1aa] hover:bg-zinc-100 dark:hover:bg-[#18181c] dark:hover:border-[#3f3f46] dark:hover:text-white transition-colors cursor-pointer"
         >
           {theme === 'dark' ? <Sun className="w-3.5 h-3.5" /> : <Moon className="w-3.5 h-3.5" />}
         </button>
@@ -275,7 +275,7 @@ export const TopBar: React.FC<TopBarProps> = ({
           type="button"
           disabled={isExporting}
           onClick={onExport}
-          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-neutral-900 hover:bg-neutral-800 dark:bg-neutral-100 dark:hover:bg-white text-white dark:text-neutral-900 text-xs font-medium transition-colors cursor-pointer disabled:opacity-50"
+          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-zinc-900 hover:bg-zinc-800 dark:bg-[#27272a] dark:hover:bg-[#3f3f46] dark:border dark:border-[#3f3f46]/80 text-white dark:text-[#fafafa] text-xs font-medium transition-colors cursor-pointer disabled:opacity-50"
         >
           {isExporting ? (
             <span className="w-3.5 h-3.5 border-2 border-current border-t-transparent rounded-full animate-spin" />

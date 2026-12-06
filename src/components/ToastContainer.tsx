@@ -14,16 +14,16 @@ export const ToastContainer: React.FC = () => {
         <div
           key={toast.id}
           onClick={() => dismissToast(toast.id)}
-          className="pointer-events-auto flex items-center gap-2 px-3.5 py-2 rounded-md bg-neutral-900 dark:bg-neutral-100 text-neutral-50 dark:text-neutral-900 border border-black/10 dark:border-white/10 text-xs font-medium shadow-md cursor-pointer animate-[toastIn_140ms_ease-out]"
+          className="pointer-events-auto flex items-center gap-2 px-3.5 py-2 rounded-md bg-zinc-900 dark:bg-[#18181c] text-zinc-50 dark:text-[#fafafa] border border-black/10 dark:border-[#3f3f46] text-xs font-medium shadow-md cursor-pointer animate-[toastIn_140ms_ease-out]"
         >
           {toast.variant === 'success' && (
-            <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 dark:text-emerald-600 shrink-0" />
+            <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
           )}
           {toast.variant === 'error' && (
-            <AlertCircle className="w-3.5 h-3.5 text-red-400 dark:text-red-600 shrink-0" />
+            <AlertCircle className="w-3.5 h-3.5 text-red-400 shrink-0" />
           )}
           {(!toast.variant || toast.variant === 'info') && (
-            <Info className="w-3.5 h-3.5 text-neutral-400 dark:text-neutral-500 shrink-0" />
+            <Info className="w-3.5 h-3.5 text-[#60a5fa] shrink-0" />
           )}
           <span>{toast.text}</span>
         </div>

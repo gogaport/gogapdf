@@ -233,21 +233,21 @@ export const SignatureModal: React.FC<SignatureModalProps> = ({ onConfirm }) => 
 
   return (
     <div
-      className="fixed inset-0 z-50 bg-black/35 flex items-center justify-center p-4"
+      className="fixed inset-0 z-50 bg-black/45 flex items-center justify-center p-4"
       onClick={() => setOpen(false)}
     >
       <div
-        className="w-full max-w-md rounded-lg bg-[#fafaf9] dark:bg-[#1a1a19] border border-neutral-200 dark:border-neutral-800 shadow-xl overflow-hidden"
+        className="w-full max-w-md rounded-lg bg-white dark:bg-[#121215] border border-zinc-200 dark:border-[#27272a] shadow-xl overflow-hidden"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}
-        <div className="px-4 py-3 border-b border-neutral-200 dark:border-neutral-800 flex items-center justify-between">
+        <div className="px-4 py-3 border-b border-zinc-200 dark:border-[#27272a] flex items-center justify-between">
           <h2 className="font-semibold text-sm">{t.sigTitle}</h2>
           <button
             type="button"
             onClick={() => setOpen(false)}
             aria-label={t.sigCancel}
-            className="p-1 rounded-md text-neutral-400 hover:text-neutral-700 dark:hover:text-neutral-200 hover:bg-neutral-200/60 dark:hover:bg-neutral-800 cursor-pointer"
+            className="p-1 rounded-md text-zinc-400 dark:text-[#71717a] hover:text-zinc-700 dark:hover:text-white hover:bg-zinc-200/60 dark:hover:bg-[#18181c] cursor-pointer"
           >
             <X className="w-4 h-4" />
           </button>
@@ -255,14 +255,14 @@ export const SignatureModal: React.FC<SignatureModalProps> = ({ onConfirm }) => 
 
         {/* Tabs */}
         <div className="px-4 pt-3.5">
-          <div className="inline-flex items-center rounded-md bg-neutral-200/70 dark:bg-neutral-800 p-0.5 text-xs font-medium">
+          <div className="inline-flex items-center rounded-md bg-zinc-100 dark:bg-[#09090b] dark:border dark:border-[#27272a] p-0.5 text-xs font-medium">
             <button
               type="button"
               onClick={() => setTab('draw')}
               className={`px-3 py-1 rounded-[4px] cursor-pointer transition-colors ${
                 tab === 'draw'
-                  ? 'bg-white dark:bg-neutral-700 text-neutral-900 dark:text-neutral-100 shadow-2xs'
-                  : 'text-neutral-500 hover:text-neutral-800 dark:text-neutral-400 dark:hover:text-neutral-200'
+                  ? 'bg-white dark:bg-[#27272a] text-zinc-900 dark:text-[#fafafa] shadow-2xs'
+                  : 'text-zinc-500 hover:text-zinc-900 dark:text-[#a1a1aa] dark:hover:text-white'
               }`}
             >
               {t.sigDrawTab}
@@ -272,8 +272,8 @@ export const SignatureModal: React.FC<SignatureModalProps> = ({ onConfirm }) => 
               onClick={() => setTab('upload')}
               className={`px-3 py-1 rounded-[4px] cursor-pointer transition-colors ${
                 tab === 'upload'
-                  ? 'bg-white dark:bg-neutral-700 text-neutral-900 dark:text-neutral-100 shadow-2xs'
-                  : 'text-neutral-500 hover:text-neutral-800 dark:text-neutral-400 dark:hover:text-neutral-200'
+                  ? 'bg-white dark:bg-[#27272a] text-zinc-900 dark:text-[#fafafa] shadow-2xs'
+                  : 'text-zinc-500 hover:text-zinc-900 dark:text-[#a1a1aa] dark:hover:text-white'
               }`}
             >
               {t.sigUploadTab}
@@ -287,7 +287,7 @@ export const SignatureModal: React.FC<SignatureModalProps> = ({ onConfirm }) => 
             <>
               <div className="flex items-center justify-between mb-3">
                 <div className="flex items-center gap-2">
-                  <span className="text-xs text-neutral-500">{t.sigColor}:</span>
+                  <span className="text-xs text-zinc-500 dark:text-[#a1a1aa]">{t.sigColor}:</span>
                   {INK_COLORS.map((c) => (
                     <button
                       key={c}
@@ -295,7 +295,7 @@ export const SignatureModal: React.FC<SignatureModalProps> = ({ onConfirm }) => 
                       onClick={() => setInkColor(c)}
                       className={`w-4 h-4 rounded-full cursor-pointer transition-transform ${
                         inkColor === c
-                          ? 'ring-2 ring-offset-2 ring-neutral-900 dark:ring-neutral-200 dark:ring-offset-[#1a1a19]'
+                          ? 'ring-2 ring-offset-2 ring-zinc-900 dark:ring-[#60a5fa] dark:ring-offset-[#121215]'
                           : 'opacity-80 hover:opacity-100'
                       }`}
                       style={{ backgroundColor: c }}
@@ -304,7 +304,7 @@ export const SignatureModal: React.FC<SignatureModalProps> = ({ onConfirm }) => 
                 </div>
 
                 <div className="flex items-center gap-1.5">
-                  <span className="text-xs text-neutral-500">{t.sigThickness}:</span>
+                  <span className="text-xs text-zinc-500 dark:text-[#a1a1aa]">{t.sigThickness}:</span>
                   {[2, 3, 5].map((w) => (
                     <button
                       key={w}
@@ -312,8 +312,8 @@ export const SignatureModal: React.FC<SignatureModalProps> = ({ onConfirm }) => 
                       onClick={() => setThickness(w)}
                       className={`w-6 h-6 rounded flex items-center justify-center cursor-pointer ${
                         thickness === w
-                          ? 'bg-neutral-200 dark:bg-neutral-700 text-neutral-900 dark:text-neutral-100'
-                          : 'text-neutral-500 hover:bg-neutral-200/60 dark:hover:bg-neutral-800'
+                          ? 'bg-zinc-200 dark:bg-[#27272a] text-zinc-900 dark:text-[#fafafa]'
+                          : 'text-zinc-500 dark:text-[#a1a1aa] hover:bg-zinc-200/60 dark:hover:bg-[#18181c]'
                       }`}
                     >
                       <span
@@ -325,8 +325,8 @@ export const SignatureModal: React.FC<SignatureModalProps> = ({ onConfirm }) => 
                 </div>
               </div>
 
-              <div className="relative rounded-md border border-neutral-200 dark:border-neutral-700 bg-white overflow-hidden">
-                <div className="pointer-events-none absolute inset-x-6 bottom-9 border-b border-dashed border-neutral-200" />
+              <div className="relative rounded-md border border-zinc-200 dark:border-[#27272a] bg-white overflow-hidden">
+                <div className="pointer-events-none absolute inset-x-6 bottom-9 border-b border-dashed border-zinc-200" />
                 <canvas
                   ref={canvasRef}
                   onPointerDown={handlePointerDown}
@@ -336,7 +336,7 @@ export const SignatureModal: React.FC<SignatureModalProps> = ({ onConfirm }) => 
                   className="w-full h-44 touch-none cursor-crosshair block"
                 />
                 {!hasStroke && (
-                  <div className="pointer-events-none absolute inset-0 flex items-center justify-center text-xs text-neutral-400">
+                  <div className="pointer-events-none absolute inset-0 flex items-center justify-center text-xs text-zinc-400">
                     {t.sigHint}
                   </div>
                 )}
@@ -346,7 +346,7 @@ export const SignatureModal: React.FC<SignatureModalProps> = ({ onConfirm }) => 
                 <button
                   type="button"
                   onClick={clearCanvas}
-                  className="px-2.5 py-1.5 rounded-md text-xs font-medium text-neutral-500 hover:text-neutral-900 dark:hover:text-neutral-100 hover:bg-neutral-200/60 dark:hover:bg-neutral-800 cursor-pointer"
+                  className="px-2.5 py-1.5 rounded-md text-xs font-medium text-zinc-500 dark:text-[#a1a1aa] hover:text-zinc-900 dark:hover:text-white hover:bg-zinc-200/60 dark:hover:bg-[#18181c] cursor-pointer"
                 >
                   {t.sigClear}
                 </button>
@@ -354,7 +354,7 @@ export const SignatureModal: React.FC<SignatureModalProps> = ({ onConfirm }) => 
                   <button
                     type="button"
                     onClick={() => setOpen(false)}
-                    className="px-3 py-1.5 rounded-md text-xs font-medium text-neutral-600 dark:text-neutral-300 hover:bg-neutral-200/60 dark:hover:bg-neutral-800 cursor-pointer"
+                    className="px-3 py-1.5 rounded-md text-xs font-medium text-zinc-600 dark:text-[#a1a1aa] hover:bg-zinc-200/60 dark:hover:bg-[#18181c] dark:hover:text-white cursor-pointer"
                   >
                     {t.sigCancel}
                   </button>
@@ -362,7 +362,7 @@ export const SignatureModal: React.FC<SignatureModalProps> = ({ onConfirm }) => 
                     type="button"
                     disabled={!hasStroke}
                     onClick={handleConfirmDraw}
-                    className="px-3.5 py-1.5 rounded-md bg-neutral-900 hover:bg-neutral-800 dark:bg-neutral-100 dark:hover:bg-white text-white dark:text-neutral-900 text-xs font-medium disabled:opacity-40 cursor-pointer disabled:cursor-default transition-colors"
+                    className="px-3.5 py-1.5 rounded-md bg-zinc-900 hover:bg-zinc-800 dark:bg-[#27272a] dark:hover:bg-[#3f3f46] dark:border dark:border-[#3f3f46]/80 text-white dark:text-[#fafafa] text-xs font-medium disabled:opacity-40 cursor-pointer disabled:cursor-default transition-colors"
                   >
                     {t.sigInsert}
                   </button>
@@ -370,9 +370,9 @@ export const SignatureModal: React.FC<SignatureModalProps> = ({ onConfirm }) => 
               </div>
             </>
           ) : (
-            <label className="flex flex-col items-center justify-center h-44 rounded-md border border-dashed border-neutral-300 dark:border-neutral-700 bg-white dark:bg-[#141413] hover:border-neutral-400 dark:hover:border-neutral-600 cursor-pointer transition-colors">
-              <Upload className="w-5 h-5 text-neutral-400 mb-2" />
-              <span className="text-xs text-neutral-500">{t.sigUploadHint}</span>
+            <label className="flex flex-col items-center justify-center h-44 rounded-md border border-dashed border-zinc-300 dark:border-[#27272a] bg-zinc-50/50 dark:bg-[#09090b] hover:border-zinc-400 dark:hover:border-[#3f3f46] dark:hover:bg-[#18181c] cursor-pointer transition-colors">
+              <Upload className="w-5 h-5 text-zinc-400 dark:text-[#71717a] mb-2" />
+              <span className="text-xs text-zinc-500 dark:text-[#a1a1aa]">{t.sigUploadHint}</span>
               <input
                 type="file"
                 accept="image/png,image/jpeg,image/webp"
@@ -387,15 +387,15 @@ export const SignatureModal: React.FC<SignatureModalProps> = ({ onConfirm }) => 
 
           {/* Saved Signatures */}
           {saved.length > 0 && (
-            <div className="mt-4 pt-3.5 border-t border-neutral-200 dark:border-neutral-800">
-              <p className="text-[11px] font-medium text-neutral-500 mb-2">
+            <div className="mt-4 pt-3.5 border-t border-zinc-200 dark:border-[#27272a]">
+              <p className="text-[11px] font-medium text-zinc-500 dark:text-[#a1a1aa] mb-2">
                 {t.sigSaved}
               </p>
               <div className="flex flex-wrap gap-2">
                 {saved.map((url, i) => (
                   <div
                     key={i}
-                    className="group relative h-11 px-2 rounded-md border border-neutral-200 dark:border-neutral-700 bg-white flex items-center cursor-pointer hover:border-neutral-400 transition-colors"
+                    className="group relative h-11 px-2 rounded-md border border-zinc-200 dark:border-[#27272a] bg-white flex items-center cursor-pointer hover:border-zinc-400 dark:hover:border-[#3f3f46] transition-colors"
                     onClick={() => handlePickSaved(url)}
                   >
                     <img
@@ -409,7 +409,7 @@ export const SignatureModal: React.FC<SignatureModalProps> = ({ onConfirm }) => 
                         e.stopPropagation();
                         removeSaved(url);
                       }}
-                      className="opacity-0 group-hover:opacity-100 absolute -top-1.5 -right-1.5 w-4 h-4 rounded-full bg-neutral-900 text-white flex items-center justify-center cursor-pointer"
+                      className="opacity-0 group-hover:opacity-100 absolute -top-1.5 -right-1.5 w-4 h-4 rounded-full bg-zinc-900 text-white flex items-center justify-center cursor-pointer"
                     >
                       <Trash2 className="w-2.5 h-2.5" />
                     </button>

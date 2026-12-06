@@ -450,7 +450,7 @@ export default function App() {
         const f = e.dataTransfer.files?.[0];
         if (f) handleFileSelected(f);
       }}
-      className="relative h-screen flex flex-col bg-[#f4f4f1] dark:bg-[#121211] text-neutral-900 dark:text-neutral-100 overflow-hidden"
+      className="relative h-screen flex flex-col bg-[#fafafa] dark:bg-[#09090b] text-zinc-900 dark:text-[#fafafa] overflow-hidden"
     >
       <TopBar
         onCloseFile={handleCloseFile}
@@ -470,7 +470,7 @@ export default function App() {
             setSelection(null);
             setEditingId(null);
           }}
-          className="flex-1 overflow-auto bg-[#e6e6e3] dark:bg-[#111110] px-6 pt-14 pb-16"
+          className="flex-1 overflow-auto bg-[#ececef] dark:bg-[#09090b] px-6 pt-14 pb-16"
         >
           <div className="flex flex-col items-center gap-10 min-w-fit mx-auto pb-16">
             {pages.map((pageMeta) => (
@@ -486,7 +486,7 @@ export default function App() {
       </div>
 
       {/* Subtle bottom status bar on mobile/narrow viewports */}
-      <div className="sm:hidden h-8 px-3 border-t border-neutral-200 dark:border-neutral-800 bg-[#fafaf9] dark:bg-[#171716] flex items-center justify-between text-[11px] text-neutral-500">
+      <div className="sm:hidden h-8 px-3 border-t border-zinc-200 dark:border-[#27272a] bg-white dark:bg-[#121215] flex items-center justify-between text-[11px] text-zinc-500 dark:text-[#71717a]">
         <span className="truncate max-w-[180px]">{fileName}</span>
         <span className="font-mono tabular-nums">
           {t.page} {activePageIndex + 1} {t.of} {pages.length}
@@ -497,10 +497,10 @@ export default function App() {
       {globalDragOver && (
         <div
           onDragLeave={() => setGlobalDragOver(false)}
-          className="fixed inset-0 z-50 bg-neutral-900/20 dark:bg-black/45 flex items-center justify-center p-6 pointer-events-none"
+          className="fixed inset-0 z-50 bg-zinc-950/20 dark:bg-black/55 flex items-center justify-center p-6 pointer-events-none"
         >
-          <div className="px-7 py-5 rounded-lg bg-white dark:bg-[#1b1b1a] border border-dashed border-neutral-400 dark:border-neutral-600 shadow-lg flex flex-col items-center gap-2">
-            <Upload className="w-5 h-5 text-neutral-600 dark:text-neutral-300" />
+          <div className="px-7 py-5 rounded-lg bg-white dark:bg-[#121215] border border-dashed border-zinc-400 dark:border-[#3f3f46] shadow-lg flex flex-col items-center gap-2">
+            <Upload className="w-5 h-5 text-zinc-600 dark:text-[#a1a1aa]" />
             <p className="text-sm font-medium">{t.dropOverlayTitle}</p>
           </div>
         </div>

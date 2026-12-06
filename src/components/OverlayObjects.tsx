@@ -228,9 +228,9 @@ const OverlayItemView: React.FC<OverlayItemViewProps> = React.memo(
           interactive && !isEditing ? 'cursor-move' : ''
         } ${
           isSelected
-            ? 'ring-1.5 ring-[#0969da]'
+            ? 'ring-1.5 ring-[#3b82f6]'
             : interactive
-              ? 'hover:ring-1 hover:ring-[#0969da]/70'
+              ? 'hover:ring-1 hover:ring-[#3b82f6]/70'
               : ''
         }`}
       >
@@ -369,7 +369,7 @@ const OverlayItemView: React.FC<OverlayItemViewProps> = React.memo(
               onPointerMove={handlePointerMove}
               onPointerUp={handlePointerUp}
               onPointerCancel={handlePointerUp}
-              className={`absolute w-2.5 h-2.5 rounded-[2px] bg-white border-1.5 border-[#0969da] shadow-2xs z-30 ${c.cls}`}
+              className={`absolute w-2.5 h-2.5 rounded-[2px] bg-white border-1.5 border-[#3b82f6] shadow-2xs z-30 ${c.cls}`}
             />
           ))}
       </div>
