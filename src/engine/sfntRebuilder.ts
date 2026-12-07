@@ -75,7 +75,25 @@ const TABLES_TO_STRIP = new Set([
   'EBSC',
   'CBDT',
   'CBLC',
+  'gasp',
+  'fvar',
+  'gvar',
+  'avar',
+  'HVAR',
+  'VVAR',
+  'MVAR',
+  'STAT',
 ]);
+
+// WinAnsi 0x80..0x9F Unicode mapping for simple embedded fonts lacking a ToUnicode CMap
+const WIN_ANSI_EXTRA: Record<number, number> = {
+  0x80: 0x20ac, 0x82: 0x201a, 0x83: 0x0192, 0x84: 0x201e, 0x85: 0x2026,
+  0x86: 0x2020, 0x87: 0x2021, 0x88: 0x02c6, 0x89: 0x2030, 0x8a: 0x0160,
+  0x8b: 0x2039, 0x8c: 0x0152, 0x8e: 0x017d, 0x91: 0x2018, 0x92: 0x2019,
+  0x93: 0x201c, 0x94: 0x201d, 0x95: 0x2022, 0x96: 0x2013, 0x97: 0x2014,
+  0x98: 0x02dc, 0x99: 0x2122, 0x9a: 0x0161, 0x9b: 0x203a, 0x9c: 0x0153,
+  0x9e: 0x017e, 0x9f: 0x0178,
+};
 
 function isCombiningMark(cp: number): boolean {
   return (
@@ -631,8 +649,8 @@ function cffCharStringHasDrawingOps(cs: Uint8Array): boolean {
     ) {
       return true;
     } else if (b0 === 14) {
-      // endchar reached before any drawing command
-      return false;
+      // endchar with >=4 args is a deprecated Type 2 seac composite glyph (e.g. accented letters)
+      return argCount >= 4;
     } else {
       argCount = 0;
     }
@@ -642,7 +660,7 @@ function cffCharStringHasDrawingOps(cs: Uint8Array): boolean {
 
 /**
  * Verify that a TrueType glyph in `glyf`/`loca` actually draws visible contours
- * (non-empty bytes, valid non-degenerate bbox + points on simple glyphs,
+ * (non-empty bytes, valid non-degenerate contours on simple glyphs,
  * and if composite, all referenced component glyphs non-empty and renderable).
  */
 function isTrueTypeGlyphRenderable(
@@ -668,13 +686,17 @@ function isTrueTypeGlyphRenderable(
     const yMin = view.getInt16(4, false);
     const xMax = view.getInt16(6, false);
     const yMax = view.getInt16(8, false);
-    // Reject degenerate 0-area bounding boxes (including PDF.js's 16-byte dummy simpleGlyph!)
-    if (xMax <= xMin || yMax <= yMin) return false;
     // Verify contour endpoint array + instructionLength fit and encode at least 3 points
+    // (rejects PDF.js's 16-byte dummy simpleGlyph which has lastEndPt === 0)
     const minHeader = 10 + numberOfContours * 2 + 2;
     if (minHeader > byteLen) return false;
     const lastEndPt = view.getUint16(10 + (numberOfContours - 1) * 2, false);
-    return lastEndPt >= 2;
+    if (lastEndPt < 2) return false;
+    // Allow subsetters that zeroed all 4 bbox fields on genuine multi-point outlines,
+    // while still rejecting inverted/degenerate non-zero boxes
+    const allZeroBbox = xMin === 0 && yMin === 0 && xMax === 0 && yMax === 0;
+    if (!allZeroBbox && (xMax <= xMin || yMax <= yMin)) return false;
+    return byteLen >= minHeader + 3;
   }
 
   // Composite glyph (numberOfContours < 0): verify every referenced component glyph exists and draws!
@@ -808,19 +830,20 @@ function buildUnicodeCmapTable(unicodeToGid: Map<number, number>): Uint8Array {
   const bmpPairs = allPairs.filter(([cp]) => cp <= 0xfffe);
   const hasAstral = allPairs.some(([cp]) => cp > 0xffff);
 
-  const fmt4 = buildFormat4Subtable(bmpPairs);
-  const fmt12 = hasAstral ? buildFormat12Subtable(allPairs) : null;
+  // Format 4 stores its byte length in uint16 (max 65535 -> max ~8189 segments)
+  const rawFmt4 = bmpPairs.length <= 8000 ? buildFormat4Subtable(bmpPairs) : null;
+  const fmt4 = rawFmt4 && rawFmt4.byteLength <= 65535 ? rawFmt4 : null;
+  const fmt12 = hasAstral || !fmt4 ? buildFormat12Subtable(allPairs) : null;
 
-  const records: Array<{ platformId: number; encodingId: number; isFmt12: boolean }> = [
-    { platformId: 0, encodingId: 3, isFmt12: false },
-  ];
+  const records: Array<{ platformId: number; encodingId: number; isFmt12: boolean }> = [];
+  if (fmt4) records.push({ platformId: 0, encodingId: 3, isFmt12: false });
   if (fmt12) records.push({ platformId: 0, encodingId: 4, isFmt12: true });
-  records.push({ platformId: 3, encodingId: 1, isFmt12: false });
+  if (fmt4) records.push({ platformId: 3, encodingId: 1, isFmt12: false });
   if (fmt12) records.push({ platformId: 3, encodingId: 10, isFmt12: true });
 
   const headerSize = 4 + records.length * 8;
   const fmt4Offset = headerSize;
-  const fmt12Offset = headerSize + fmt4.byteLength;
+  const fmt12Offset = headerSize + (fmt4 ? fmt4.byteLength : 0);
   const totalSize = fmt12Offset + (fmt12 ? fmt12.byteLength : 0);
 
   const cmap = new Uint8Array(totalSize);
@@ -835,7 +858,7 @@ function buildUnicodeCmapTable(unicodeToGid: Map<number, number>): Uint8Array {
     view.setUint32(off + 4, records[i].isFmt12 ? fmt12Offset : fmt4Offset, false);
   }
 
-  cmap.set(fmt4, fmt4Offset);
+  if (fmt4) cmap.set(fmt4, fmt4Offset);
   if (fmt12) cmap.set(fmt12, fmt12Offset);
   return cmap;
 }
@@ -1044,22 +1067,41 @@ export function rebuildEmbeddedSfnt(fontObj: PdfJsFontLike): RebuiltSfnt | null 
 
     const minPrintableAdvW = Math.max(1, Math.round(unitsPerEm * 0.04));
 
+    const getPdfWidthForChar = (pdfCharCode?: number): number | undefined => {
+      if (pdfCharCode !== undefined) {
+        const w = getNumericMapValue(fontObj.widths, pdfCharCode);
+        if (w !== undefined) return w;
+      }
+      if (
+        typeof fontObj.defaultWidth === 'number' &&
+        Number.isFinite(fontObj.defaultWidth) &&
+        fontObj.defaultWidth >= 50 &&
+        fontObj.defaultWidth <= 2500
+      ) {
+        return fontObj.defaultWidth;
+      }
+      return undefined;
+    };
+
     /**
      * Strict binary validation for any non-whitespace glyph candidate:
      * rejects empty outlines, degenerate bboxes, missing composite components,
-     * zero/tiny advance widths, and `.notdef` clones (including PDF.js dupFirstEntry).
+     * zero/tiny advance widths (unless PDF `/Widths` supplies a valid positive width to repair `hmtx`),
+     * and `.notdef` clones (including PDF.js dupFirstEntry).
      */
     const isValidPrintableGlyph = (cp: number, gid: number, pdfCharCode?: number): boolean => {
       if (gid <= 0 || gid >= numGlyphs) return false;
 
-      // Reject combining-less zero/garbage advance widths (prevents overlapping/invisible chars!)
+      // Reject combining-less zero/garbage advance widths (prevents overlapping/invisible chars!),
+      // while rescuing CFF/subset fonts whose `hmtx` was zeroed by PDF.js when `/Widths` has the real width
       if (!isCombiningMark(cp)) {
         const advW = advanceWidths[gid] ?? 0;
-        if (advW < minPrintableAdvW) return false;
-        // Also reject if PDF font dictionary explicitly assigned 0 width to this charCode
-        if (pdfCharCode !== undefined) {
-          const pdfW = getNumericMapValue(fontObj.widths, pdfCharCode);
-          if (pdfW !== undefined && pdfW <= 0) return false;
+        const explicitPdfW =
+          pdfCharCode !== undefined ? getNumericMapValue(fontObj.widths, pdfCharCode) : undefined;
+        if (explicitPdfW !== undefined && explicitPdfW <= 0) return false;
+        if (advW < minPrintableAdvW) {
+          const repairW = explicitPdfW ?? getPdfWidthForChar(pdfCharCode);
+          if (repairW === undefined || repairW < 40) return false;
         }
       }
 
@@ -1096,6 +1138,18 @@ export function rebuildEmbeddedSfnt(fontObj: PdfJsFontLike): RebuiltSfnt | null 
       existingCmap
     );
 
+    const recordPdfWidth = (gid: number, cc?: number) => {
+      const explicitW = cc !== undefined ? getNumericMapValue(fontObj.widths, cc) : undefined;
+      const pdfW =
+        explicitW ??
+        ((advanceWidths[gid] ?? 0) < minPrintableAdvW ? getPdfWidthForChar(cc) : undefined);
+      if (pdfW !== undefined && pdfW >= 40 && pdfW <= 2500) {
+        const list = gidToPdfWidth.get(gid) ?? [];
+        list.push(pdfW);
+        gidToPdfWidth.set(gid, list);
+      }
+    };
+
     let spacePdfCharCode: number | null = null;
     for (const [cc, str] of toUnicodeEntries) {
       const chars = Array.from(str);
@@ -1115,7 +1169,8 @@ export function rebuildEmbeddedSfnt(fontObj: PdfJsFontLike): RebuiltSfnt | null 
           fcGid > 0 &&
           fcGid < numGlyphs &&
           isEmptyGlyph(fcGid) &&
-          (advanceWidths[fcGid] ?? 0) >= minPrintableAdvW
+          ((advanceWidths[fcGid] ?? 0) >= minPrintableAdvW ||
+            (getNumericMapValue(fontObj.widths, cc) ?? 0) >= 50)
         ) {
           unicodeToGid.set(cp, fcGid);
           mappedGidsFromToUnicode.add(fcGid);
@@ -1138,11 +1193,31 @@ export function rebuildEmbeddedSfnt(fontObj: PdfJsFontLike): RebuiltSfnt | null 
       if (gid && !unicodeToGid.has(cp) && isValidPrintableGlyph(cp, gid, cc)) {
         unicodeToGid.set(cp, gid);
         mappedGidsFromToUnicode.add(gid);
-        const pdfW = getNumericMapValue(fontObj.widths, cc);
-        if (pdfW !== undefined && pdfW >= 50 && pdfW <= 2500) {
-          const list = gidToPdfWidth.get(gid) ?? [];
-          list.push(pdfW);
-          gidToPdfWidth.set(gid, list);
+        recordPdfWidth(gid, cc);
+      }
+    }
+
+    // Step 1.5: Fallback for simple (non-composite) embedded fonts missing a ToUnicode CMap
+    // whose PDF.js `existingCmap` only maps Private Use Area `toFontChar[cc]` codes.
+    if (mappedGidsFromToUnicode.size === 0 && !fontObj.composite && fontObj.toFontChar) {
+      for (let cc = 32; cc <= 255; cc++) {
+        const fc = getNumericMapValue(fontObj.toFontChar, cc);
+        if (fc === undefined) continue;
+        const gid = existingCmap.get(fc);
+        if (!gid || gid <= 0 || gid >= numGlyphs) continue;
+        const cp = cc >= 0x80 && cc <= 0x9f ? WIN_ANSI_EXTRA[cc] : cc;
+        if (!cp || cp < 32) continue;
+        if (cp === 32 || cp === 160) {
+          if (spacePdfCharCode === null) spacePdfCharCode = cc;
+          if (!unicodeToGid.has(cp) && isEmptyGlyph(gid)) {
+            unicodeToGid.set(cp, gid);
+          }
+          continue;
+        }
+        if (!unicodeToGid.has(cp) && isValidPrintableGlyph(cp, gid, cc)) {
+          unicodeToGid.set(cp, gid);
+          mappedGidsFromToUnicode.add(gid);
+          recordPdfWidth(gid, cc);
         }
       }
     }
@@ -1176,6 +1251,7 @@ export function rebuildEmbeddedSfnt(fontObj: PdfJsFontLike): RebuiltSfnt | null 
         if (isWhitespaceCodePoint(cp)) continue;
         if (!unicodeToGid.has(cp) && isValidPrintableGlyph(cp, gid)) {
           unicodeToGid.set(cp, gid);
+          recordPdfWidth(gid);
         }
       }
     }
@@ -1187,7 +1263,7 @@ export function rebuildEmbeddedSfnt(fontObj: PdfJsFontLike): RebuiltSfnt | null 
       if (cps.length !== 2) return false;
       const a = Math.min(cps[0], cps[1]);
       const b = Math.max(cps[0], cps[1]);
-      // I (0x49) / l (0x6C) / | (0x7C), or hyphen/underscore, or straight quotes
+      // I (0x49) / l (0x6C) / | (0x7C)
       return (
         (a === 0x49 && b === 0x6c) ||
         (a === 0x49 && b === 0x7c) ||
@@ -1240,19 +1316,25 @@ export function rebuildEmbeddedSfnt(fontObj: PdfJsFontLike): RebuiltSfnt | null 
 
     if (unicodeToGid.size === 0) return null;
 
-    // Step 2.8: Sync TrueType `hmtx` advance widths to explicit PDF `/Widths` when they differ
-    // materially so inline browser editing matches PDF.js canvas glyph spacing 1:1.
+    // Step 2.8: Repair zero-width `hmtx` entries (common in CFF/Type1C subsets) and sync
+    // TrueType advance widths to explicit PDF `/Widths` when they differ slightly.
+    // For CFF fonts with valid existing `hmtx` widths, preserve them so non-1000-UPM FontMatrix
+    // scaling never doubles glyph advances.
     let hmtxDirty = false;
-    if (isTrueType && gidToPdfWidth.size > 0) {
+    if (gidToPdfWidth.size > 0) {
       for (const [gid, pdfWs] of gidToPdfWidth) {
         if (gid <= 0 || gid >= numGlyphs || pdfWs.length !== 1) continue;
         const expectedAdv = Math.round((pdfWs[0] / 1000) * unitsPerEm);
         const curAdv = advanceWidths[gid] ?? 0;
-        if (
-          expectedAdv >= minPrintableAdvW &&
-          curAdv > 0 &&
-          expectedAdv >= curAdv * 0.45 &&
-          expectedAdv <= curAdv * 2.2 &&
+        if (expectedAdv < minPrintableAdvW) continue;
+        if (curAdv < minPrintableAdvW) {
+          // Repair missing/zero `hmtx` width directly from PDF `/Widths`
+          advanceWidths[gid] = expectedAdv;
+          hmtxDirty = true;
+        } else if (
+          isTrueType &&
+          expectedAdv >= curAdv * 0.65 &&
+          expectedAdv <= curAdv * 1.55 &&
           Math.abs(expectedAdv - curAdv) > Math.max(4, unitsPerEm * 0.02)
         ) {
           advanceWidths[gid] = expectedAdv;
@@ -1291,9 +1373,15 @@ export function rebuildEmbeddedSfnt(fontObj: PdfJsFontLike): RebuiltSfnt | null 
       )
     );
 
-    if (spaceGid > 0 && isTrueType && rawPdfSpaceW && rawPdfSpaceW > 50 && rawPdfSpaceW < 1000) {
+    if (spaceGid > 0 && rawPdfSpaceW && rawPdfSpaceW > 50 && rawPdfSpaceW < 1000) {
       const curSpaceAdv = advanceWidths[spaceGid] ?? 0;
-      if (Math.abs(curSpaceAdv - targetSpaceAdvW) > Math.max(4, unitsPerEm * 0.02)) {
+      if (
+        curSpaceAdv < minPrintableAdvW ||
+        (isTrueType &&
+          targetSpaceAdvW >= curSpaceAdv * 0.65 &&
+          targetSpaceAdvW <= curSpaceAdv * 1.55 &&
+          Math.abs(curSpaceAdv - targetSpaceAdvW) > Math.max(4, unitsPerEm * 0.02))
+      ) {
         advanceWidths[spaceGid] = targetSpaceAdvW;
         hmtxDirty = true;
       }
@@ -1451,3 +1539,190 @@ export function rebuildEmbeddedSfnt(fontObj: PdfJsFontLike): RebuiltSfnt | null 
     return null;
   }
 }
+
+function buildMinimalNameTable(family: string, subfamily: string): Uint8Array {
+  const safeFamily = (family.replace(/[^\x20-\x7e]/g, '') || 'PDFDocFont').slice(0, 48);
+  const safeSub = (subfamily.replace(/[^\x20-\x7e]/g, '') || 'Regular').slice(0, 24);
+  const fullName = safeSub === 'Regular' ? safeFamily : `${safeFamily} ${safeSub}`;
+  const psName = `${safeFamily}-${safeSub}`.replace(/[^A-Za-z0-9-]/g, '').slice(0, 60) || 'PDFDocFont';
+
+  const entries: Array<[number, string]> = [
+    [1, safeFamily],
+    [2, safeSub],
+    [4, fullName],
+    [6, psName],
+  ];
+  const encoded = entries.map(([id, str]) => {
+    const buf = new Uint8Array(str.length * 2);
+    const v = new DataView(buf.buffer);
+    for (let i = 0; i < str.length; i++) {
+      v.setUint16(i * 2, str.charCodeAt(i), false);
+    }
+    return { id, buf };
+  });
+
+  const headerLen = 6 + encoded.length * 12;
+  const strLen = encoded.reduce((s, e) => s + e.buf.byteLength, 0);
+  const out = new Uint8Array(headerLen + strLen);
+  const view = new DataView(out.buffer);
+  view.setUint16(0, 0, false); // format
+  view.setUint16(2, encoded.length, false);
+  view.setUint16(4, headerLen, false);
+
+  let strOff = 0;
+  for (let i = 0; i < encoded.length; i++) {
+    const recOff = 6 + i * 12;
+    view.setUint16(recOff, 3, false); // Windows platform
+    view.setUint16(recOff + 2, 1, false); // Unicode BMP
+    view.setUint16(recOff + 4, 0x0409, false); // en-US
+    view.setUint16(recOff + 6, encoded[i].id, false);
+    view.setUint16(recOff + 8, encoded[i].buf.byteLength, false);
+    view.setUint16(recOff + 10, strOff, false);
+    out.set(encoded[i].buf, headerLen + strOff);
+    strOff += encoded[i].buf.byteLength;
+  }
+  return out;
+}
+
+function buildMinimalOs2Table(
+  unitsPerEm: number,
+  ascent: number,
+  descent: number,
+  weight: number,
+  italic: boolean
+): Uint8Array {
+  const out = new Uint8Array(96);
+  const view = new DataView(out.buffer);
+  const safeAsc = Math.max(1, Math.min(32767, ascent || Math.round(unitsPerEm * 0.85)));
+  const safeDesc = Math.min(-1, Math.max(-32768, descent < 0 ? descent : -Math.round(unitsPerEm * 0.2)));
+  const wClass = Math.min(900, Math.max(100, Math.round(weight / 100) * 100));
+  const fsSel = (italic ? 0x01 : 0) | (wClass >= 600 ? 0x20 : 0) | (!italic && wClass < 600 ? 0x40 : 0);
+
+  view.setUint16(0, 3, false); // version 3
+  view.setInt16(2, Math.round(unitsPerEm * 0.5), false); // xAvgCharWidth
+  view.setUint16(4, wClass, false);
+  view.setUint16(6, 5, false); // usWidthClass = Medium
+  view.setUint16(8, 0, false); // fsType
+  view.setInt16(10, Math.round(unitsPerEm * 0.65), false);
+  view.setInt16(12, Math.round(unitsPerEm * 0.6), false);
+  view.setInt16(16, Math.round(unitsPerEm * 0.14), false);
+  view.setInt16(18, Math.round(unitsPerEm * 0.65), false);
+  view.setInt16(20, Math.round(unitsPerEm * 0.6), false);
+  view.setInt16(24, Math.round(unitsPerEm * 0.48), false);
+  view.setInt16(26, Math.round(unitsPerEm * 0.05), false);
+  view.setInt16(28, Math.round(unitsPerEm * 0.26), false);
+  // achVendID = 'GOGA'
+  out[58] = 0x47;
+  out[59] = 0x4f;
+  out[60] = 0x47;
+  out[61] = 0x41;
+  view.setUint16(62, fsSel, false);
+  view.setUint16(64, 0x0020, false); // usFirstCharIndex
+  view.setUint16(66, 0xffff, false); // usLastCharIndex
+  view.setInt16(68, safeAsc, false); // sTypoAscender
+  view.setInt16(70, safeDesc, false); // sTypoDescender
+  view.setInt16(72, 0, false); // sTypoLineGap
+  view.setUint16(74, Math.min(65535, Math.abs(safeAsc)), false); // usWinAscent
+  view.setUint16(76, Math.min(65535, Math.abs(safeDesc)), false); // usWinDescent
+  view.setUint32(78, 1, false); // ulCodePageRange1 (Latin 1)
+  view.setInt16(86, Math.round(unitsPerEm * 0.5), false); // sxHeight
+  view.setInt16(88, Math.round(unitsPerEm * 0.7), false); // sCapHeight
+  view.setUint16(90, 0, false); // usDefaultChar
+  view.setUint16(92, 0x0020, false); // usBreakChar
+  view.setUint16(94, 1, false); // usMaxContext
+  return out;
+}
+
+/**
+ * Last-resort OTS sanitizer when browser `FontFace.load()` rejects a rebuilt embedded PDF font
+ * (e.g. corrupt TrueType hinting bytecode `fpgm`/`prep`/`cvt `, invalid `OS/2` or `name` table).
+ * Keeps ONLY required outline/metric tables and synthesizes valid minimal `OS/2`, `name`, `post`.
+ */
+export function sanitizeSfntForOts(
+  sfntBytes: Uint8Array,
+  familyName: string,
+  weight: number,
+  italic: boolean
+): Uint8Array | null {
+  try {
+    if (sfntBytes.byteLength < 64) return null;
+    const view = new DataView(sfntBytes.buffer, sfntBytes.byteOffset, sfntBytes.byteLength);
+    const sfntVersion = view.getUint32(0, false);
+    const isTrueType = sfntVersion === 0x00010000 || sfntVersion === 0x74727565;
+    const isCff = sfntVersion === 0x4f54544f;
+    if (!isTrueType && !isCff) return null;
+
+    const numTables = view.getUint16(4, false);
+    if (numTables === 0 || 12 + numTables * 16 > sfntBytes.byteLength) return null;
+
+    const coreTags = isTrueType
+      ? new Set(['head', 'hhea', 'maxp', 'hmtx', 'cmap', 'loca', 'glyf'])
+      : new Set(['head', 'hhea', 'maxp', 'hmtx', 'cmap', 'CFF ']);
+
+    const tables = new Map<string, Uint8Array>();
+    for (let i = 0; i < numTables; i++) {
+      const off = 12 + i * 16;
+      const tag = String.fromCharCode(
+        view.getUint8(off),
+        view.getUint8(off + 1),
+        view.getUint8(off + 2),
+        view.getUint8(off + 3)
+      );
+      if (!coreTags.has(tag)) continue;
+      const offset = view.getUint32(off + 8, false);
+      const length = view.getUint32(off + 12, false);
+      if (offset + length <= sfntBytes.byteLength && length > 0) {
+        tables.set(tag, sfntBytes.slice(offset, offset + length));
+      }
+    }
+
+    const head = tables.get('head');
+    const hhea = tables.get('hhea');
+    const maxp = tables.get('maxp');
+    const hmtx = tables.get('hmtx');
+    const cmap = tables.get('cmap');
+    if (!head || !hhea || !maxp || !hmtx || !cmap || head.byteLength < 54 || hhea.byteLength < 36) {
+      return null;
+    }
+
+    // Clamp `head` fields OTS strictly validates
+    const headView = new DataView(head.buffer, head.byteOffset, head.byteLength);
+    headView.setUint32(12, 0x5f0f3cf5, false); // magicNumber
+    const rawUpm = headView.getUint16(18, false);
+    const unitsPerEm = rawUpm >= 16 && rawUpm <= 16384 ? rawUpm : 1000;
+    headView.setUint16(18, unitsPerEm, false);
+    headView.setInt16(48, 2, false); // fontDirectionHint
+    headView.setInt16(52, 0, false); // glyphDataFormat
+
+    // Clamp `hhea` fields OTS strictly validates
+    const hheaView = new DataView(hhea.buffer, hhea.byteOffset, hhea.byteLength);
+    hheaView.setUint32(0, 0x00010000, false);
+    const ascent = hheaView.getInt16(4, false);
+    const descent = hheaView.getInt16(6, false);
+    if (hheaView.getInt16(18, false) === 0 && hheaView.getInt16(20, false) === 0) {
+      hheaView.setInt16(18, 1, false); // caretSlopeRise
+    }
+    hheaView.setInt16(32, 0, false); // metricDataFormat
+
+    // Clean minimal `post` v3.0 (32 bytes)
+    const post3 = new Uint8Array(32);
+    new DataView(post3.buffer).setUint32(0, 0x00030000, false);
+    tables.set('post', post3);
+
+    const sub =
+      weight >= 600 && italic
+        ? 'Bold Italic'
+        : weight >= 600
+          ? 'Bold'
+          : italic
+            ? 'Italic'
+            : 'Regular';
+    tables.set('name', buildMinimalNameTable(familyName, sub));
+    tables.set('OS/2', buildMinimalOs2Table(unitsPerEm, ascent, descent, weight, italic));
+
+    return assembleSfnt(sfntVersion, tables);
+  } catch {
+    return null;
+  }
+}
+

@@ -1,6 +1,6 @@
 import type { DocumentFontInfo, FontFamily } from '../types/editor';
 import { formatWeightLabel, type InspectedFontStyle } from './fontInspector';
-import { rebuildEmbeddedSfnt } from './sfntRebuilder';
+import { rebuildEmbeddedSfnt, sanitizeSfntForOts } from './sfntRebuilder';
 import {
   ensureWebFontLoaded,
   getCategoryFallbackWebSlug,
@@ -61,31 +61,50 @@ export async function registerDocumentFont(
 
   let fontFace: FontFace | null = null;
   let hasEmbeddedData = false;
+  let finalSfntBytes: Uint8Array | null = rebuilt?.sfntBytes ?? null;
 
   if (
     rebuilt &&
     typeof document !== 'undefined' &&
     typeof FontFace !== 'undefined'
   ) {
+    const descriptors: FontFaceDescriptors = {
+      weight: '100 900',
+      style: inspected.italic ? 'italic' : 'normal',
+    };
+    // Restrict the browser shaper strictly to validated outlines so missing/stripped chars
+    // NEVER touch this subset face and fall straight through to the full-charset companion!
+    if (rebuilt.unicodeRange) {
+      descriptors.unicodeRange = rebuilt.unicodeRange;
+    }
+
     try {
-      const descriptors: FontFaceDescriptors = {
-        weight: '100 900',
-        style: inspected.italic ? 'italic' : 'normal',
-      };
-      // Restrict the browser shaper strictly to validated outlines so missing/stripped chars
-      // NEVER touch this subset face and fall straight through to the full-charset companion!
-      if (rebuilt.unicodeRange) {
-        descriptors.unicodeRange = rebuilt.unicodeRange;
-      }
       const face = new FontFace(cssFamily, rebuilt.sfntBytes.slice(), descriptors);
       await face.load();
       document.fonts.add(face);
       fontFace = face;
       hasEmbeddedData = true;
     } catch {
-      // Browser OTS rejected this embedded binary; fall back seamlessly to web/bundled companion
-      fontFace = null;
-      hasEmbeddedData = false;
+      // Retry once with aggressive OTS sanitization (strips corrupt hinting/OS2/name/post tables)
+      const sanitized = sanitizeSfntForOts(
+        rebuilt.sfntBytes,
+        inspected.baseFamilyName || cssFamily,
+        inspected.exactWeight,
+        inspected.italic
+      );
+      if (sanitized) {
+        try {
+          const retryFace = new FontFace(cssFamily, sanitized.slice(), descriptors);
+          await retryFace.load();
+          document.fonts.add(retryFace);
+          fontFace = retryFace;
+          finalSfntBytes = sanitized;
+          hasEmbeddedData = true;
+        } catch {
+          fontFace = null;
+          hasEmbeddedData = false;
+        }
+      }
     }
   } else if (rebuilt) {
     // Non-browser environment (e.g. Node tests)
@@ -121,7 +140,7 @@ export async function registerDocumentFont(
     // can fail fontkit's CFF subsetter so export verifies/falls back cleanly
     canEmbedInPdf: Boolean(rebuilt && rebuilt.isTrueType),
     glyphCount: rebuilt?.glyphCount ?? 0,
-    sfntBytes: rebuilt?.sfntBytes ?? null,
+    sfntBytes: finalSfntBytes,
     charset: rebuilt?.charset ?? new Set<number>(),
     unicodeRange: rebuilt?.unicodeRange ?? '',
     ascentRatio: rebuilt?.ascentRatio ?? 0.89,

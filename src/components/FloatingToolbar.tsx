@@ -24,7 +24,7 @@ import {
   getDocumentFont,
 } from '../engine/documentFontRegistry';
 import { formatWeightLabel } from '../engine/fontInspector';
-import { ensureWebFontLoaded } from '../engine/webFontLoader';
+import { ensureWebFontLoaded, POPULAR_WEB_FONTS } from '../engine/webFontLoader';
 import { getRotatedBoxAabb } from '../engine/textGeometry';
 
 interface FloatingToolbarProps {
@@ -126,6 +126,9 @@ export const FloatingToolbar: React.FC<FloatingToolbarProps> = ({
       }
     }
     if (webFontSlug) {
+      if (POPULAR_WEB_FONTS.some((f) => f.slug === webFontSlug)) {
+        return { value: `web:${webFontSlug}` };
+      }
       // User toggled Bold/Italic on a document font to a variant loaded from Fontsource
       const baseMatch = documentFonts.find((f) => f.webFontSlug === webFontSlug);
       const baseLabel = baseMatch?.baseFamilyName || webFontSlug;
@@ -163,6 +166,13 @@ export const FloatingToolbar: React.FC<FloatingToolbarProps> = ({
           ))}
         </optgroup>
       )}
+      <optgroup label={t.fontGroupPopular}>
+        {POPULAR_WEB_FONTS.map((f) => (
+          <option key={f.slug} value={`web:${f.slug}`}>
+            {f.label}
+          </option>
+        ))}
+      </optgroup>
       <optgroup label={t.fontGroupStandard}>
         <option value="std:arial">{t.fontArial}</option>
         <option value="std:times">{t.fontTimes}</option>
@@ -206,6 +216,23 @@ export const FloatingToolbar: React.FC<FloatingToolbarProps> = ({
             webFontSlug: docFont.webFontSlug,
             bold: docFont.weight >= 600,
             italic: docFont.italic,
+          },
+          true
+        );
+      } else if (val.startsWith('web:')) {
+        const slug = val.slice(4);
+        const preset = POPULAR_WEB_FONTS.find((f) => f.slug === slug);
+        const fam: FontFamily = preset?.fallbackFamily ?? b.fontFamily;
+        const w = b.bold ? 700 : 400;
+        void ensureWebFontLoaded(slug, w, b.italic, b.text, fam);
+        updateTextBlock(
+          pageIndex,
+          b.id,
+          {
+            docFontId: undefined,
+            webFontSlug: slug,
+            fontFamily: fam,
+            fontWeight: w,
           },
           true
         );
@@ -527,6 +554,23 @@ export const FloatingToolbar: React.FC<FloatingToolbarProps> = ({
             webFontSlug: docFont.webFontSlug,
             bold: docFont.weight >= 600,
             italic: docFont.italic,
+          },
+          true
+        );
+      } else if (val.startsWith('web:')) {
+        const slug = val.slice(4);
+        const preset = POPULAR_WEB_FONTS.find((f) => f.slug === slug);
+        const fam: FontFamily = preset?.fallbackFamily ?? o.fontFamily;
+        const w = o.bold ? 700 : 400;
+        void ensureWebFontLoaded(slug, w, o.italic, o.text, fam);
+        updateOverlay(
+          pageIndex,
+          o.id,
+          {
+            docFontId: undefined,
+            webFontSlug: slug,
+            fontFamily: fam,
+            fontWeight: w,
           },
           true
         );

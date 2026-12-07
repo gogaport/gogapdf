@@ -498,9 +498,14 @@ export async function extractTextBlocksFromPage(
             gap > maxFs * 0.16 &&
             !prev.str.endsWith(' ') &&
             !run.str.startsWith(' ');
+          const spaceCount = !needsSpace
+            ? 0
+            : gap > maxFs * 0.55
+              ? Math.min(4, Math.max(2, Math.round(gap / (maxFs * 0.28))))
+              : 1;
           const { ux, uy, dx, dy } = getRotationVectors(prev.rotation);
           const totalW = prev.charWeight + run.charWeight;
-          prev.str = prev.str + (needsSpace ? ' ' : '') + run.str;
+          prev.str = prev.str + (spaceCount > 0 ? ' '.repeat(spaceCount) : '') + run.str;
           const newEnd = Math.max(prevEnd, run.along + run.width);
           prev.width = newEnd - prev.along;
           prev.height = Math.max(prev.height, run.height);

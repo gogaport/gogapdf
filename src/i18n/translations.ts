@@ -46,6 +46,7 @@ export const translations = {
 
     // Floating toolbar
     fontGroupDocument: 'Шрифты документа',
+    fontGroupPopular: 'Популярные',
     fontGroupStandard: 'Стандартные',
     fontArial: 'Arial (Sans)',
     fontTimes: 'Times (Serif)',
@@ -160,6 +161,7 @@ export const translations = {
 
     // Floating toolbar
     fontGroupDocument: 'Document fonts',
+    fontGroupPopular: 'Popular',
     fontGroupStandard: 'Standard',
     fontArial: 'Arial (Sans)',
     fontTimes: 'Times (Serif)',

@@ -165,12 +165,13 @@ export function parseOpenTypeMeta(data: Uint8Array): OpenTypeMeta {
       }
     }
 
-    // 5. `name` table -> extract Family (1), Subfamily (2), Full (4), PostScript (6)
+    // 5. `name` table -> extract Typographic Family (16), Subfamily (17), Family (1), Subfamily (2), Full (4), PostScript (6)
     const nameTbl = tables.get('name');
     if (nameTbl && nameTbl.length >= 6) {
       const count = view.getUint16(nameTbl.offset + 2, false);
       const strOffset = nameTbl.offset + view.getUint16(nameTbl.offset + 4, false);
-      for (let i = 0; i < Math.min(count, 40); i++) {
+      const typoNames: string[] = [];
+      for (let i = 0; i < Math.min(count, 60); i++) {
         const rec = nameTbl.offset + 6 + i * 12;
         if (rec + 12 > nameTbl.offset + nameTbl.length) break;
         const platformId = view.getUint16(rec, false);
@@ -178,7 +179,7 @@ export function parseOpenTypeMeta(data: Uint8Array): OpenTypeMeta {
         const len = view.getUint16(rec + 8, false);
         const off = view.getUint16(rec + 10, false);
 
-        if (![1, 2, 4, 6].includes(nameId) || len === 0 || len > 160) continue;
+        if (![1, 2, 4, 6, 16, 17].includes(nameId) || len === 0 || len > 160) continue;
         const start = strOffset + off;
         if (start + len > data.byteLength) continue;
 
@@ -196,9 +197,15 @@ export function parseOpenTypeMeta(data: Uint8Array): OpenTypeMeta {
           }
         }
         const trimmed = decoded.trim();
-        if (trimmed && !result.names.includes(trimmed)) {
+        if (!trimmed) continue;
+        if (nameId === 16) {
+          if (!typoNames.includes(trimmed)) typoNames.push(trimmed);
+        } else if (!result.names.includes(trimmed)) {
           result.names.push(trimmed);
         }
+      }
+      if (typoNames.length > 0) {
+        result.names = [...typoNames, ...result.names.filter((n) => !typoNames.includes(n))];
       }
     }
   } catch {
@@ -339,38 +346,33 @@ function detectWeightFromName(combinedNames: string): number | null {
   // Strip random 4+ digit subsetter IDs (e.g. "Inter-SemiBold-7720-3800") so trailing digits
   // like "3800" or "1900" never falsely match CSS numeric weights 800/900!
   const cleaned = combinedNames.replace(/(?:[-_]\d{4,6})+(?=\b|\s|$)/g, '');
-  // Split CamelCase boundaries so "InterMedium" / "RobotoLight" / "LatoBlack" match cleanly
+  // Split CamelCase boundaries so "InterMedium" / "RobotoLight" / "MontserratThinBold" match cleanly
   const normalized = cleaned
     .replace(/([a-z])([A-Z])/g, '$1 $2')
     .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2');
 
-  if (/extra[\s_-]?light|ultra[\s_-]?light|(?:^|[\s_-])w?200(?:\b|_)/i.test(normalized)) return 200;
-  if (/\bthin\b|hairline|(?:^|[\s_-])w?100(?:\b|_)/i.test(normalized)) return 100;
-  if (/\blight\b|[-_,]lt(?:\d|$|[\s_-])|(?:^|[\s_-])w?300(?:\b|_)/i.test(normalized)) return 300;
-  if (/extra[\s_-]?bold|ultra[\s_-]?bold|(?:^|[\s_-])w?800(?:\b|_)/i.test(normalized)) return 800;
-  if (/\bblack\b|\bheavy\b|(?:^|[\s_-])w?900(?:\b|_)/i.test(normalized)) return 900;
-  if (
-    /semi[\s_-]?bold|demi[\s_-]?bold|\bdemi\b|[-_,]sb(?:\d|$|[\s_-])|(?:^|[\s_-])w?600(?:\b|_)/i.test(
-      normalized
-    )
-  ) {
-    return 600;
+  // Match the LAST weight token in the string so variable-font legacy prefixes like
+  // "Montserrat Thin Bold" or "Montserrat Thin Regular" resolve to Bold(700) / Regular(400), not Thin(100)!
+  const tokenRe =
+    /(extra[\s_-]?light|ultra[\s_-]?light|extra[\s_-]?bold|ultra[\s_-]?bold|semi[\s_-]?bold|demi[\s_-]?bold|\bthin\b|hairline|\blight\b|\bblack\b|\bheavy\b|\bdemi\b|\bmedium\b|boldmt|bold|cmbx|\bregular\b|\bnormal\b|\bbook\b|\broman\b|(?:^|[\s_-])w?[1-9]00(?:\b|_)|[-_,](?:lt|sb|md|bd|bi|rg|r|b)(?:\d|$|[\s_-]))/gi;
+
+  let lastMatch: string | null = null;
+  let m: RegExpExecArray | null;
+  while ((m = tokenRe.exec(normalized)) !== null) {
+    lastMatch = m[1];
   }
-  if (/\bmedium\b|[-_,]md(?:\d|$|[\s_-])|(?:^|[\s_-])w?500(?:\b|_)/i.test(normalized)) return 500;
-  if (
-    /bold|\bboldmt\b|cmbx|[-_,]b(?:\d|$|[\s_-])|[-_,]bd(?:\d|$|[\s_-])|[-_,]bi(?:\d|$|[\s_-])|(?:^|[\s_-])w?700(?:\b|_)/i.test(
-      normalized
-    )
-  ) {
-    return 700;
-  }
-  if (
-    /\bregular\b|\bnormal\b|\bbook\b|\broman\b|[-_,]r(?:\d|$|[\s_-])|[-_,]rg(?:\d|$|[\s_-])|(?:^|[\s_-])w?400(?:\b|_)/i.test(
-      normalized
-    )
-  ) {
-    return 400;
-  }
+  if (!lastMatch) return null;
+
+  const tok = lastMatch.trim().toLowerCase();
+  if (/extra[\s_-]?light|ultra[\s_-]?light|w?200/.test(tok)) return 200;
+  if (/thin|hairline|w?100/.test(tok)) return 100;
+  if (/light|^[-_,]lt|w?300/.test(tok)) return 300;
+  if (/extra[\s_-]?bold|ultra[\s_-]?bold|w?800/.test(tok)) return 800;
+  if (/black|heavy|w?900/.test(tok)) return 900;
+  if (/semi[\s_-]?bold|demi[\s_-]?bold|demi|^[-_,]sb|w?600/.test(tok)) return 600;
+  if (/medium|^[-_,]md|w?500/.test(tok)) return 500;
+  if (/bold|cmbx|^[-_,](?:bd|bi|b)|w?700/.test(tok)) return 700;
+  if (/regular|normal|book|roman|^[-_,](?:rg|r)|w?400/.test(tok)) return 400;
   return null;
 }
 
@@ -430,16 +432,23 @@ export function inspectPdfJsFont(
     fontObj?.cssFontInfo?.fontWeight || fontObj?.systemFontInfo?.style?.weight || '',
     10
   );
-  const nameWeight = detectWeightFromName(combinedNames);
+  const primaryNameWeight = detectWeightFromName(fontObj?.name || '');
+  const nameWeight = primaryNameWeight ?? detectWeightFromName(combinedNames);
 
   let exactWeight = 400;
   let weightExplicit = false;
 
-  if (nameWeight !== null) {
-    exactWeight = nameWeight;
+  if (ot?.weightClass !== null && ot?.weightClass !== undefined) {
+    // Non-synthetic OpenType OS/2 usWeightClass is authoritative over variable-font legacy name tables
+    // (e.g. Fontsource Montserrat-Regular/Bold have nameId=1 "Montserrat Thin" but OS/2 weightClass 400/700!)
+    if (ot.weightClass === 400 && (ot.bold === true || fontObj?.bold === true || (primaryNameWeight !== null && primaryNameWeight >= 600))) {
+      exactWeight = primaryNameWeight && primaryNameWeight >= 600 ? primaryNameWeight : 700;
+    } else {
+      exactWeight = ot.weightClass;
+    }
     weightExplicit = true;
-  } else if (ot?.weightClass !== null && ot?.weightClass !== undefined && ot.weightClass !== 400) {
-    exactWeight = ot.weightClass;
+  } else if (nameWeight !== null) {
+    exactWeight = nameWeight;
     weightExplicit = true;
   } else if (!isNaN(cssWeightNum) && cssWeightNum >= 100 && cssWeightNum <= 950) {
     exactWeight = Math.min(900, Math.max(100, Math.round(cssWeightNum / 100) * 100));
@@ -450,9 +459,6 @@ export function inspectPdfJsFont(
   } else if (fontObj?.bold === true || ot?.bold === true) {
     exactWeight = 700;
     weightExplicit = true;
-  } else if (ot?.weightClass === 400) {
-    exactWeight = 400;
-    weightExplicit = true;
   } else if (
     fontObj?.missingFile &&
     fontObj.bold === false &&
@@ -461,6 +467,14 @@ export function inspectPdfJsFont(
   ) {
     exactWeight = 400;
     weightExplicit = true;
+  }
+
+  // Chrome/Skia converts variable Google Fonts (e.g. Montserrat/Inter 400/500/600/700) into Type3
+  // subsets ALL named after the minimum axis master (`*-Thin`, `*-ExtraLight`, `*-Regular`);
+  // reset to 400 + unknown so Layer 4 visual stroke-thickness analysis recovers the true weight!
+  if (fontObj?.isType3Font && exactWeight <= 400) {
+    exactWeight = 400;
+    weightExplicit = false;
   }
 
   const isBoldExplicit = exactWeight >= 600;
@@ -505,24 +519,16 @@ export function inspectPdfJsFont(
       : baseFamilyName
     : '';
 
-  // Chrome/Skia converts variable Google Fonts (e.g. Inter 400/500/600/700) into Type3
-  // subsets that are ALL named `*-Regular`; leave boldCertainty='unknown' so Layer 4
-  // visual stroke-thickness analysis recovers the true rendered weight!
-  if (fontObj?.isType3Font && exactWeight === 400) {
-    weightExplicit = false;
-  }
-
   // Exact CSS font stack PDF.js used to draw this font on canvas when no embedded binary exists
-  // (e.g. non-embedded Calibri -> `"Calibri",g_d0_s1,sans-serif`). Reusing it on screen prevents
-  // jarring font swaps when clicking non-embedded text lines.
+  // (mirrors pdf.mjs CanvasGraphics.setFont: `fontObj.systemFontInfo?.css || `"${loadedName}", ${fallbackName}``)
   let canvasCssFont: string | null = null;
   if (fontObj && (fontObj.missingFile || fontObj.isInvalidPDFjsFont)) {
     if (fontObj.systemFontInfo?.css) {
       canvasCssFont = fontObj.systemFontInfo.css;
+    } else if (fontObj.loadedName) {
+      canvasCssFont = `"${fontObj.loadedName}", ${fontObj.fallbackName || 'sans-serif'}`;
     } else if (fontObj.fallbackName) {
-      canvasCssFont = baseFamilyName
-        ? `"${baseFamilyName}", ${fontObj.fallbackName}`
-        : fontObj.fallbackName;
+      canvasCssFont = fontObj.fallbackName;
     }
   }
 
