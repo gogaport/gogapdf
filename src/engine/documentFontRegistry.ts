@@ -136,9 +136,10 @@ export async function registerDocumentFont(
     fallbackFamily: inspected.family,
     webFontSlug,
     hasEmbeddedData,
-    // `@pdf-lib/fontkit` reliably embeds TrueType (`glyf`+`loca`) SFNTs; PDF.js-compiled CFF `OTTO`
-    // can fail fontkit's CFF subsetter so export verifies/falls back cleanly
-    canEmbedInPdf: Boolean(rebuilt && rebuilt.isTrueType),
+    // TrueType embeds with `subset: true`; CFF `OTTO` embeds with `subset: false` (already PDF-subsetted)
+    // so BOTH TrueType and CFF embedded PDF fonts preserve 100% exact glyph outlines on export!
+    canEmbedInPdf: Boolean(rebuilt && finalSfntBytes),
+    isTrueType: Boolean(rebuilt?.isTrueType),
     glyphCount: rebuilt?.glyphCount ?? 0,
     sfntBytes: finalSfntBytes,
     charset: rebuilt?.charset ?? new Set<number>(),
@@ -289,14 +290,39 @@ export function listDocumentFontsForUi(): DocumentFontInfo[] {
     webFontSlug: e.webFontSlug,
     hasEmbeddedData: e.hasEmbeddedData,
     canEmbedInPdf: e.canEmbedInPdf,
+    isTrueType: e.isTrueType,
     glyphCount: e.glyphCount,
   }));
+}
+
+const GENERIC_CSS_FAMILIES = new Set([
+  'sans-serif',
+  'serif',
+  'monospace',
+  'cursive',
+  'fantasy',
+  'system-ui',
+  'ui-sans-serif',
+  'ui-serif',
+  'ui-monospace',
+]);
+
+/**
+ * Strip generic CSS keywords (`sans-serif`, `serif`, `monospace`) from a PDF.js `canvasCssFont`
+ * so inserting it before a matched Fontsource companion never short-circuits the fallback chain.
+ */
+function stripGenericCssNames(cssStack: string): string {
+  const cleaned = cssStack
+    .split(',')
+    .map((p) => p.trim())
+    .filter((p) => p.length > 0 && !GENERIC_CSS_FAMILIES.has(p.replace(/^['"]|['"]$/g, '').toLowerCase()));
+  return cleaned.join(', ');
 }
 
 /**
  * Build the complete CSS `font-family` fallback stack for an editable text block:
  *   1) Exact embedded PDF font (plus multi-page sibling subsets, strictly unicodeRange-gated)
- *      OR exact PDF.js canvas CSS font stack when the font was not embedded (`missingFile`)
+ *      OR exact named PDF.js system font stack (stripped of generic tails) when not embedded
  *   2) Exact matched Fontsource companion web font at exact numeric weight (auto-fallback on 404)
  *   3) Bundled local TTF family fallback
  */
@@ -317,9 +343,12 @@ export function buildCssFontStack(
       parts.push(`'${sib.cssFamily}'`);
     }
   } else if (docFont?.canvasCssFont) {
-    // Non-embedded PDF font: reuse the exact CSS font stack PDF.js drew on canvas
-    // so clicking a line never jumps to a different typeface.
-    parts.push(docFont.canvasCssFont);
+    // Non-embedded PDF font: reuse named system fonts PDF.js rendered on canvas,
+    // stripping generic tails so our matched Fontsource companion & bundled TTF stay reachable.
+    const namedOnly = stripGenericCssNames(docFont.canvasCssFont);
+    if (namedOnly) {
+      parts.push(namedOnly);
+    }
   }
 
   const effectiveSlug = resolveEffectiveWebSlug(

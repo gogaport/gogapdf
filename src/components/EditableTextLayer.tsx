@@ -98,17 +98,33 @@ const TextBlockItem: React.FC<TextBlockItemProps> = React.memo(
 
     const showCover = block.isModified || block.isDeleted || isEditing;
     const blockRot = block.rotation || 0;
+    const isParagraph = Boolean(block.isParagraph);
+    const lineHeightRatio = block.lineHeightRatio || 1.24;
+    const horizScale = block.horizScale && Math.abs(block.horizScale - 1) > 0.02 ? block.horizScale : 1;
     const { ux, uy, dx, dy } = getRotationVectors(blockRot);
+
+    // Combine rotation and optional horizontal scaling (Tz) cleanly around local (0, 0)
+    const transformParts: string[] = [];
+    if (blockRot !== 0) transformParts.push(`rotate(${blockRot}deg)`);
+    if (horizScale !== 1) transformParts.push(`scaleX(${horizScale})`);
+    const textTransform = transformParts.length > 0 ? transformParts.join(' ') : undefined;
     const rotTransform = blockRot !== 0 ? `rotate(${blockRot}deg)` : undefined;
 
-    // Cover rect matches pdfExporter.ts padding (covers anti-aliasing halo & descenders cleanly)
-    const padX = 1.5;
-    const padTop = 1.0;
-    const padBottom = 0.8;
+    // Use exact pre-clamped cover rect(s) when available (zero clipping of adjacent lines!).
+    // Fall back to tight minimal padding only for rotated or legacy blocks without origCoverRects.
     const useInpaintCover = block.coverMode === 'inpaint' && Boolean(block.inpaintDataUrl);
+    const padX = 1.0;
+    const padTop = 0.4;
+    const padBottom = 0.4;
     const coverAabb = useInpaintCover
       ? getRotatedBoxAabb(block.origX, block.origY, block.origWidth, block.origHeight, blockRot)
       : null;
+
+    const solidCoverRects =
+      !useInpaintCover && block.origCoverRects && block.origCoverRects.length > 0 && blockRot === 0
+        ? block.origCoverRects
+        : null;
+
     const covLeft = useInpaintCover && coverAabb
       ? Math.max(0, coverAabb.x - padX) * scale
       : (block.origX - padX * ux - padTop * dx) * scale;
@@ -145,7 +161,7 @@ const TextBlockItem: React.FC<TextBlockItemProps> = React.memo(
       resolvedCssFont,
       effectiveWeight,
       block.italic,
-      1.24,
+      lineHeightRatio,
       ascentRatio,
       descentRatio,
       block.origText || block.text
@@ -154,8 +170,7 @@ const TextBlockItem: React.FC<TextBlockItemProps> = React.memo(
     const textLeftPx = (curBaseX - offsetPt * dx) * scale;
     const textTopPx = (curBaseY - offsetPt * dy) * scale;
 
-    // Measure actual width using the real resolved font metrics so edited boxes fit tightly
-    // and never clip newly typed characters on the right edge
+    // Measure actual width & height using the real resolved font metrics
     const maxAvailWidthPx =
       getMaxRunLengthOnPage(
         block.x,
@@ -165,40 +180,110 @@ const TextBlockItem: React.FC<TextBlockItemProps> = React.memo(
         pageHeight,
         block.origWidth
       ) * scale;
-    const lines = block.text.split('\n');
-    let maxMeasuredPt = 0;
-    for (const line of lines) {
-      const measured =
-        measureTextWidthWithCss(
-          line,
-          resolvedCssFont,
-          block.fontSize,
-          effectiveWeight,
-          block.italic
-        ) + Math.max(0, line.length - 1) * block.letterSpacing;
-      if (measured > maxMeasuredPt) maxMeasuredPt = measured;
-    }
-    const caretPad = isEditing
-      ? Math.max(16, Math.ceil(block.fontSize * scale * 1.1))
-      : 6;
-    const estimatedWidthPx = Math.min(
-      maxAvailWidthPx,
-      Math.max(
-        block.origWidth * scale + (isEditing ? 10 : 3),
-        maxMeasuredPt * scale + caretPad
-      )
-    );
-    const lineHeightPx = block.fontSize * scale * 1.24;
-    const descenderPad = Math.ceil(block.fontSize * scale * 0.08);
-    const textHeightPx = Math.max(
-      block.origHeight * scale,
-      lines.length * lineHeightPx + descenderPad
-    );
 
-    // Prevent browser synthetic faux-bolding on embedded PDF outlines or exact-weight web fonts
-    // while still permitting bold/italic synthesis on system fallback fonts (`canvasCssFont`)
+    const lineHeightPx = block.fontSize * scale * lineHeightRatio;
+    const descenderPad = Math.ceil(block.fontSize * scale * 0.14);
+
+    let estimatedWidthPx: number;
+    let textHeightPx: number;
+
+    if (isParagraph) {
+      // Paragraph wraps inside its column width (+ 0.45em tolerance so lines don't wrap early).
+      // When explicit '\n' breaks are present, allow slightly wider edited lines up to page edge.
+      let paraBoxWidthPt = Math.max(block.width, block.origWidth) + block.fontSize * 0.45;
+      if (block.text.includes('\n')) {
+        const availPt = maxAvailWidthPx / scale;
+        for (const rawLine of block.text.split('\n')) {
+          const lineW =
+            (measureTextWidthWithCss(
+              rawLine,
+              resolvedCssFont,
+              block.fontSize,
+              effectiveWeight,
+              block.italic
+            ) +
+              Math.max(0, rawLine.length - 1) * block.letterSpacing) *
+            horizScale;
+          if (lineW + 4 > paraBoxWidthPt && lineW + 4 <= availPt) {
+            paraBoxWidthPt = lineW + 4;
+          }
+        }
+      }
+      estimatedWidthPx = Math.min(maxAvailWidthPx, (paraBoxWidthPt / horizScale) * scale);
+
+      // Estimate wrapped line count accurately so textarea and static div never clip bottom lines
+      const wrapWidthPt = Math.max(20, (estimatedWidthPx / scale) * horizScale);
+      let wrappedLinesCount = 0;
+      for (const rawLine of block.text.split('\n')) {
+        if (!rawLine) {
+          wrappedLinesCount += 1;
+          continue;
+        }
+        const tokens = rawLine.split(/(\s+)/);
+        let cur = '';
+        let subLines = 1;
+        for (const tok of tokens) {
+          const cand = cur + tok;
+          const candW =
+            (measureTextWidthWithCss(
+              cand,
+              resolvedCssFont,
+              block.fontSize,
+              effectiveWeight,
+              block.italic
+            ) +
+              Math.max(0, cand.length - 1) * block.letterSpacing) *
+            horizScale;
+          if (!cur || candW <= wrapWidthPt) {
+            cur = cand;
+          } else {
+            subLines += 1;
+            cur = tok.trimStart();
+          }
+        }
+        wrappedLinesCount += subLines;
+      }
+      textHeightPx = Math.max(
+        block.origHeight * scale,
+        wrappedLinesCount * lineHeightPx + descenderPad
+      );
+    } else {
+      const lines = block.text.split('\n');
+      let maxMeasuredPt = 0;
+      for (const line of lines) {
+        const measured =
+          measureTextWidthWithCss(
+            line,
+            resolvedCssFont,
+            block.fontSize,
+            effectiveWeight,
+            block.italic
+          ) + Math.max(0, line.length - 1) * block.letterSpacing;
+        if (measured > maxMeasuredPt) maxMeasuredPt = measured;
+      }
+      const caretPad = isEditing
+        ? Math.max(16, Math.ceil(block.fontSize * scale * 1.1))
+        : 6;
+      estimatedWidthPx = Math.min(
+        maxAvailWidthPx / horizScale,
+        Math.max(
+          (block.origWidth / horizScale) * scale + (isEditing ? 10 : 3),
+          maxMeasuredPt * scale + caretPad
+        )
+      );
+      textHeightPx = Math.max(
+        block.origHeight * scale,
+        lines.length * lineHeightPx + descenderPad
+      );
+    }
+
+    // Prevent browser synthetic faux-bolding on embedded PDF outlines or exact-weight web fonts,
+    // EXCEPT when the PDF itself simulated bold (Tr=2 stroke / double-strike) on a regular embedded font!
+    const isSynthBoldOnEmbedded = Boolean(
+      block.isSyntheticBold && block.bold && docFont?.hasEmbeddedData && docFont.weight < 600
+    );
     const hasNativeWeight =
-      Boolean(docFont?.hasEmbeddedData) ||
+      (Boolean(docFont?.hasEmbeddedData) && !isSynthBoldOnEmbedded) ||
       (!docFont?.canvasCssFont &&
         isWebFontVariantReady(effectiveWebSlug, effectiveWeight, block.italic, block.fontFamily));
 
@@ -217,11 +302,15 @@ const TextBlockItem: React.FC<TextBlockItemProps> = React.memo(
       fontWeight: effectiveWeight,
       fontStyle: block.italic ? 'italic' : 'normal',
       fontSynthesis: hasNativeWeight ? 'style' : undefined,
+      WebkitTextStroke: isSynthBoldOnEmbedded
+        ? `${Math.max(0.25, block.fontSize * 0.028 * scale)}px ${block.color}`
+        : undefined,
       letterSpacing:
         Math.abs(block.letterSpacing) >= 0.05
           ? `${block.letterSpacing * scale}px`
           : undefined,
-      lineHeight: 1.24,
+      lineHeight: lineHeightRatio,
+      textAlign: isParagraph ? (block.textAlign ?? 'left') : undefined,
       color: block.color,
       textDecoration: block.underline ? 'underline' : undefined,
       textDecorationColor: block.underline ? block.color : undefined,
@@ -270,47 +359,78 @@ const TextBlockItem: React.FC<TextBlockItemProps> = React.memo(
       dragRef.current = null;
     };
 
+    const solidCoverBg =
+      block.coverMode === 'custom'
+        ? block.coverColor
+        : block.origBgColor || '#ffffff';
+
     return (
       <>
-        {/* 1. Background cover patch over original text position */}
+        {/* 1. Background cover patch(es) over original text position (strictly neighbor-clamped!) */}
         {showCover && block.coverMode !== 'transparent' && (
-          <div
-            onClick={block.isDeleted ? handleClick : undefined}
-            style={{
-              position: 'absolute',
-              left: `${covLeft}px`,
-              top: `${covTop}px`,
-              width: `${covWidth}px`,
-              height: `${covHeight}px`,
-              transform: useInpaintCover ? undefined : rotTransform,
-              transformOrigin: useInpaintCover ? undefined : '0 0',
-              backgroundColor:
-                useInpaintCover
-                  ? 'transparent'
-                  : block.coverMode === 'custom'
-                    ? block.coverColor
-                    : block.origBgColor || '#ffffff',
-              pointerEvents: block.isDeleted && isSelectTool ? 'auto' : 'none',
-            }}
-            className={
-              block.isDeleted && isSelectTool
-                ? `cursor-pointer ${
-                    isSelected
-                      ? 'ring-1.5 ring-red-400/80 ring-dashed'
-                      : 'hover:ring-1 hover:ring-red-400/50 hover:ring-dashed'
-                  }`
-                : ''
-            }
-          >
-            {useInpaintCover && block.inpaintDataUrl && (
-              <img
-                src={block.inpaintDataUrl}
-                alt=""
-                draggable={false}
-                className="w-full h-full block object-fill select-none pointer-events-none"
-              />
-            )}
-          </div>
+          solidCoverRects ? (
+            <>
+              {solidCoverRects.map((rect, rIdx) => (
+                <div
+                  key={rIdx}
+                  onClick={block.isDeleted ? handleClick : undefined}
+                  style={{
+                    position: 'absolute',
+                    left: `${rect.x * scale}px`,
+                    top: `${rect.y * scale}px`,
+                    width: `${rect.width * scale}px`,
+                    height: `${rect.height * scale}px`,
+                    backgroundColor: solidCoverBg,
+                    zIndex: 5,
+                    pointerEvents: block.isDeleted && isSelectTool ? 'auto' : 'none',
+                  }}
+                  className={
+                    block.isDeleted && isSelectTool
+                      ? `cursor-pointer ${
+                          isSelected
+                            ? 'ring-1.5 ring-red-400/80 ring-dashed'
+                            : 'hover:ring-1 hover:ring-red-400/50 hover:ring-dashed'
+                        }`
+                      : ''
+                  }
+                />
+              ))}
+            </>
+          ) : (
+            <div
+              onClick={block.isDeleted ? handleClick : undefined}
+              style={{
+                position: 'absolute',
+                left: `${covLeft}px`,
+                top: `${covTop}px`,
+                width: `${covWidth}px`,
+                height: `${covHeight}px`,
+                transform: useInpaintCover ? undefined : rotTransform,
+                transformOrigin: useInpaintCover ? undefined : '0 0',
+                backgroundColor: useInpaintCover ? 'transparent' : solidCoverBg,
+                zIndex: 5,
+                pointerEvents: block.isDeleted && isSelectTool ? 'auto' : 'none',
+              }}
+              className={
+                block.isDeleted && isSelectTool
+                  ? `cursor-pointer ${
+                      isSelected
+                        ? 'ring-1.5 ring-red-400/80 ring-dashed'
+                        : 'hover:ring-1 hover:ring-red-400/50 hover:ring-dashed'
+                    }`
+                  : ''
+              }
+            >
+              {useInpaintCover && block.inpaintDataUrl && (
+                <img
+                  src={block.inpaintDataUrl}
+                  alt=""
+                  draggable={false}
+                  className="w-full h-full block object-fill select-none pointer-events-none"
+                />
+              )}
+            </div>
+          )
         )}
 
         {/* 2. Interactive / Edited text region */}
@@ -323,8 +443,8 @@ const TextBlockItem: React.FC<TextBlockItemProps> = React.memo(
               top: `${showCover ? textTopPx : block.origY * scale}px`,
               width: `${showCover ? estimatedWidthPx : block.origWidth * scale}px`,
               height: `${showCover ? textHeightPx : block.origHeight * scale}px`,
-              transform: rotTransform,
-              transformOrigin: rotTransform ? '0 0' : undefined,
+              transform: showCover ? textTransform : rotTransform,
+              transformOrigin: (showCover ? textTransform : rotTransform) ? '0 0' : undefined,
               pointerEvents: isSelectTool ? 'auto' : 'none',
               zIndex: isEditing ? 30 : isSelected ? 25 : showCover ? 15 : 10,
             }}
@@ -405,14 +525,16 @@ const TextBlockItem: React.FC<TextBlockItemProps> = React.memo(
                   resize: 'none',
                   overflow: 'hidden',
                   background: 'transparent',
-                  whiteSpace: 'pre',
+                  whiteSpace: isParagraph ? 'pre-wrap' : 'pre',
+                  wordBreak: isParagraph ? 'break-word' : undefined,
                 }}
               />
             ) : showCover ? (
               <div
                 style={{
                   ...fontStyle,
-                  whiteSpace: 'pre',
+                  whiteSpace: isParagraph ? 'pre-wrap' : 'pre',
+                  wordBreak: isParagraph ? 'break-word' : undefined,
                   userSelect: 'none',
                 }}
               >

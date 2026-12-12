@@ -104,6 +104,38 @@ export const translations = {
     sigHint: 'Нарисуй подпись мышью, тачпадом или пальцем',
     sigUploadHint: 'Выбери PNG с прозрачным фоном или JPG',
 
+    // Photo A4 -> Editable PDF
+    photoToPdfBtn: 'Фото A4 → PDF',
+    photoToPdfTitle: 'Фото листа A4 → электронный PDF',
+    photoToPdfDesc: 'Сфотографируй лист A4 — выровняем перспективу, уберём тени и перенесём данные в редактируемый PDF.',
+    photoUploadHint: 'Выбери или перетащи фото листа A4 (JPG, PNG, WebP)',
+    photoTakeBtn: 'Сделать фото',
+    photoPickBtn: 'Выбрать фото',
+    photoAddPage: 'Добавить лист',
+    photoRotateLeft: 'Повернуть влево',
+    photoRotateRight: 'Повернуть вправо',
+    photoAutoCorners: 'Найти лист A4',
+    photoFullFrame: 'Весь кадр',
+    photoDragHint: 'Потяни углы по краям листа A4 для точного выравнивания',
+    photoModeDigital: 'Электронный PDF',
+    photoModeDigitalDesc: 'Чистый белый A4 с векторным текстом, таблицами и печатями',
+    photoModeScan: 'Чистый скан',
+    photoModeScanDesc: 'Выровненный скан без теней + сразу редактируемый текст',
+    photoBuildBtn: 'Создать и редактировать',
+    photoStageWarp: 'Выравниваю перспективу A4...',
+    photoStageEnhance: 'Убираю тени и выравниваю фон...',
+    photoStageOcrInit: 'Запускаю распознавание...',
+    photoStageOcrLang: 'Загружаю словари RU + EN...',
+    photoStageOcrRun: 'Переношу текст и структуру...',
+    photoStageBuild: 'Собираю электронный PDF...',
+    photoSuccessToast: (lines: number) =>
+      lines > 0
+        ? `PDF готов: перенесено строк — ${lines}. Можно редактировать!`
+        : 'PDF создан. Можно редактировать или добавить текст.',
+    photoErrorToast: 'Не удалось обработать фото. Проверь изображение и интернет для OCR.',
+    featPhotoTitle: 'Фото A4 → PDF',
+    featPhotoDesc: 'Сфоткай бумажный лист A4 — сайт выровняет его и перенесёт в редактируемый PDF.',
+
     // Misc
     page: 'Стр.',
     of: 'из',
@@ -127,7 +159,7 @@ export const translations = {
     trySample: 'Open sample',
     footerNote: 'No account, no watermarks',
     featEditTitle: 'Text',
-    featEditDesc: 'Click any line to edit. Font, weight, and color match automatically.',
+    featEditDesc: 'Click any line or paragraph to edit. Font, weight, and color stay identical.',
     featOcrTitle: 'Scans',
     featOcrDesc: 'Built-in Russian and English OCR right on the page.',
     featToolsTitle: 'Markup',
@@ -193,7 +225,7 @@ export const translations = {
     ocrProgressLang: 'Loading RU + EN language data...',
     ocrProgressRun: 'Reading text on page...',
     ocrDoneToast: (count: number) =>
-      `Done: found ${count} line${count === 1 ? '' : 's'}`,
+      `Done: found ${count} block${count === 1 ? '' : 's'}`,
     ocrEmptyToast: 'No text found on this page',
     ocrErrorToast: 'OCR failed. Internet access is needed to fetch language data.',
 
@@ -209,6 +241,38 @@ export const translations = {
     sigSaved: 'Recent',
     sigHint: 'Draw using mouse, trackpad, or touch',
     sigUploadHint: 'Choose a transparent PNG or JPG',
+
+    // Photo A4 -> Editable PDF
+    photoToPdfBtn: 'Photo A4 → PDF',
+    photoToPdfTitle: 'Photo of A4 sheet → Electronic PDF',
+    photoToPdfDesc: 'Snap a photo of a paper A4 sheet — we flatten perspective, remove shadows, and rebuild an editable PDF.',
+    photoUploadHint: 'Choose or drop A4 sheet photo (JPG, PNG, WebP)',
+    photoTakeBtn: 'Take photo',
+    photoPickBtn: 'Choose photo',
+    photoAddPage: 'Add page',
+    photoRotateLeft: 'Rotate left',
+    photoRotateRight: 'Rotate right',
+    photoAutoCorners: 'Auto-detect A4',
+    photoFullFrame: 'Full frame',
+    photoDragHint: 'Drag the 4 corners onto the A4 sheet edges for exact flattening',
+    photoModeDigital: 'Electronic PDF',
+    photoModeDigitalDesc: 'Crisp white A4 with vector editable text, table lines & stamps',
+    photoModeScan: 'Clean Scan',
+    photoModeScanDesc: 'Shadow-free flattened scan with instant editable text',
+    photoBuildBtn: 'Create & Edit PDF',
+    photoStageWarp: 'Flattening A4 perspective...',
+    photoStageEnhance: 'Removing shadows & whitening paper...',
+    photoStageOcrInit: 'Starting OCR...',
+    photoStageOcrLang: 'Loading RU + EN dictionaries...',
+    photoStageOcrRun: 'Extracting text & layout...',
+    photoStageBuild: 'Generating electronic PDF...',
+    photoSuccessToast: (lines: number) =>
+      lines > 0
+        ? `PDF ready: transferred ${lines} line${lines === 1 ? '' : 's'}. Ready to edit!`
+        : 'PDF created. Ready to edit.',
+    photoErrorToast: 'Failed to process photo. Check the image and internet for OCR.',
+    featPhotoTitle: 'Photo A4 → PDF',
+    featPhotoDesc: 'Snap a paper A4 sheet — flattens perspective and converts it into an editable PDF.',
 
     // Misc
     page: 'Page',

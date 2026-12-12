@@ -162,26 +162,29 @@ const KNOWN_ALIAS_TO_SLUG: Array<[RegExp, string]> = [
   [/^caladea/i, 'caladea'],
   [/^bebas[\s_-]?neue/i, 'bebas-neue'],
 
-  // Proprietary Office / OS / Brand / Corporate fonts -> exact metric or closest open-source match
+  // Proprietary Office / OS / Brand / Corporate / LaTeX fonts -> exact metric or closest open-source match
   [/^calibri/i, 'carlito'],
   [/^cambria/i, 'caladea'],
   [/^aptos/i, 'inter'],
   [/^corbel|^candara/i, 'open-sans'],
   [/^constantia/i, 'noto-serif'],
-  [/^arial[\s_-]?narrow|^helvetica[\s_-]?(?:neue[\s_-]?)?(?:condensed|narrow)/i, 'archivo-narrow'],
-  [/^arial|helvetica|liberation[\s_-]?sans|neue[\s_-]?haas|nimbus[\s_-]?sans|free[\s_-]?sans|swiss|pragmatica|helios|univers|franklin[\s_-]?gothic|akzidenz|aktiv[\s_-]?grotesk|loma/i, 'arimo'],
-  [/^times|liberation[\s_-]?serif|nimbus[\s_-]?roman|free[\s_-]?serif|century[\s_-]?schoolbook/i, 'tinos'],
-  [/^courier|liberation[\s_-]?mono|nimbus[\s_-]?mono|free[\s_-]?mono/i, 'cousine'],
+  [/^arial[\s_-]?narrow|^helvetica[\s_-]?(?:neue[\s_-]?)?(?:condensed|narrow)|^deja[\s_-]?vu[\s_-]?sans[\s_-]?condensed/i, 'archivo-narrow'],
+  [/^arial|helvetica|liberation[\s_-]?sans|neue[\s_-]?haas|nimbus[\s_-]?san|free[\s_-]?sans|swiss|pragmatica|helios|univers|franklin[\s_-]?gothic|akzidenz|aktiv[\s_-]?grotesk|loma/i, 'arimo'],
+  [/^times|liberation[\s_-]?serif|nimbus[\s_-]?rom|free[\s_-]?serif|century[\s_-]?schoolbook|charter/i, 'tinos'],
+  [/^cm[rbs]|^lm[\s_-]?roman|^cmu[\s_-]?serif|^computer[\s_-]?modern/i, 'eb-garamond'],
+  [/^cmss|^lm[\s_-]?sans|^cmu[\s_-]?sans/i, 'inter'],
+  [/^cmtt|^lm[\s_-]?mono|^cmu[\s_-]?typewriter/i, 'jetbrains-mono'],
+  [/^courier|liberation[\s_-]?mono|nimbus[\s_-]?mon|free[\s_-]?mono/i, 'cousine'],
   [/^sf[\s_-]?(?:pro|ui|compact|display|text)|san[\s_-]?francisco|apple[\s_-]?system|segoe[\s_-]?ui|^segoe(?:\s|$)/i, 'inter'],
   [/^yandex[\s_-]?sans|tinkoff[\s_-]?sans|vk[\s_-]?sans|sber[\s_-]?sans|sb[\s_-]?sans|tilda[\s_-]?sans|als[\s_-]?hauss|rf[\s_-]?dewi|vela[\s_-]?sans|graphik|interstate|sohne|söhne|suisse|geist(?:\s|$)|neue[\s_-]?montreal|roobert|aeonik/i, 'inter'],
   [/^verdana|tahoma|lucida[\s_-]?sans|lucida[\s_-]?grande/i, 'open-sans'],
-  [/^trebuchet|optima|ff[\s_-]?meta|syntax|rotis/i, 'fira-sans'],
+  [/^trebuchet|optima|ff[\s_-]?meta|syntax|rotis|fs[\s_-]?me|pf[\s_-]?beau/i, 'fira-sans'],
   [/^georgia/i, 'lora'],
   [/^garamond|sabon|bembo/i, 'eb-garamond'],
   [/^palatino|book[\s_-]?antiqua|minion|didot|bodoni/i, 'crimson-pro'],
-  [/^baskerville|caslon|hoefler|charter|bookman|utopia/i, 'libre-baskerville'],
+  [/^baskerville|caslon|hoefler|bookman|utopia/i, 'libre-baskerville'],
   [/^futura|century[\s_-]?gothic|avant[\s_-]?garde|tw[\s_-]?cen|itc[\s_-]?avant/i, 'jost'],
-  [/^azo[\s_-]?sans|gotham|proxima[\s_-]?nova|metropolis|museo[\s_-]?sans|geometria|panton|visby|qanelas|campton|galano|gordita|geomanist|axiforma|mark[\s_-]?pro/i, 'montserrat'],
+  [/^azo[\s_-]?sans|gotham|gotha[\s_-]?pro|proxima[\s_-]?nova|metropolis|museo[\s_-]?sans|geometria|panton|visby|qanelas|campton|galano|gordita|geomanist|axiforma|mark[\s_-]?pro/i, 'montserrat'],
   [/^avenir|circular|gilroy|tt[\s_-]?norms|tt[\s_-]?commons|tt[\s_-]?hoves|circe|gt[\s_-]?walsheim|cera[\s_-]?pro|euclid|brandon|averta|sofia[\s_-]?pro|satoshi|centra|eina|moderat|harmonia|neutra/i, 'plus-jakarta-sans'],
   [/^myriad|frutiger|gill[\s_-]?sans|the[\s_-]?sans|klavika|corpid/i, 'source-sans-3'],
   [/^din[\s_-]?condensed|trade[\s_-]?gothic|news[\s_-]?gothic|alternate[\s_-]?gothic/i, 'barlow-condensed'],
@@ -265,6 +268,7 @@ export function resolveEffectiveWebSlug(
 /**
  * Strip PDF subset prefix (e.g. "ABCDEF+"), trailing numeric suffixes ("-9742"),
  * optical-size tags ("_18pt"), and style/weight suffixes to get a clean family name.
+ * Preserves width modifiers (`Condensed`, `Narrow`) so condensed fonts match their exact companion!
  */
 export function extractBaseFamilyName(rawName: string): string {
   if (!rawName) return '';
@@ -277,9 +281,10 @@ export function extractBaseFamilyName(rawName: string): string {
   name = name.replace(/[\s_-]?\d{1,2}pt\b/gi, '');
   // Strip PostScript foundry suffixes at the end
   name = name.replace(/(?:PSMT|MT|PS|Std|Pro|LT|WGL|Cyr|EF|BQ|BT|TT)$/i, '');
-  // Strip trailing weight/style tokens (loop in case of "SemiBoldItalic" or "-Bold-Oblique")
+  // Strip trailing weight/style tokens (loop in case of "SemiBoldItalic" or "-Bold-Oblique"),
+  // intentionally keeping width modifiers (`Condensed`/`Narrow`) intact for accurate alias matching!
   const styleTail =
-    /[\s_-]*(?:extra[\s_-]?light|ultra[\s_-]?light|semi[\s_-]?bold|demi[\s_-]?bold|extra[\s_-]?bold|ultra[\s_-]?bold|bold[\s_-]?italic|bold[\s_-]?oblique|medium[\s_-]?italic|light[\s_-]?italic|thin|hairline|extralight|ultralight|light|regular|normal|roman|book|medium|semibold|demibold|demi|bold|extrabold|ultrabold|black|heavy|italic|oblique|slant|slanted|kursiv|bd|bi|it|rg|md|sb|lt|bk|cn|cond|condensed|narrow|display|text|caption|subhead)$/i;
+    /[\s_-]*(?:extra[\s_-]?light|ultra[\s_-]?light|semi[\s_-]?bold|demi[\s_-]?bold|extra[\s_-]?bold|ultra[\s_-]?bold|bold[\s_-]?italic|bold[\s_-]?oblique|medium[\s_-]?italic|light[\s_-]?italic|thin|hairline|extralight|ultralight|xlight|light|regular|regu|reg|normal|roman|book|medium|med|semibold|demibold|demi|semi|bold|extrabold|ultrabold|xbold|black|heavy|italic|oblique|slant|slanted|kursiv|bd|bi|it|rg|md|sb|lt|bk|display|text|caption|subhead|web)$/i;
   for (let i = 0; i < 4; i++) {
     const next = name.replace(styleTail, '').trim();
     if (next === name || next.length < 2) break;

@@ -1,9 +1,11 @@
 import * as pdfjsLib from 'pdfjs-dist';
 import type { PDFPageProxy } from './pdfLoader';
-import type { FontFamily, TextBlock } from '../types/editor';
+import type { CoverRect, FontFamily, TextBlock } from '../types/editor';
 import {
   calibrateFontAndSpacing,
   ensureBrowserFontLoaded,
+  getResolvedCssFontFamily,
+  measureTextWidthWithCss,
 } from './fontManager';
 import {
   detectStrokeBoldFonts,
@@ -18,6 +20,8 @@ import {
 import {
   detectUnderline,
   estimateVisualWeight,
+  findCleanVerticalSeparator,
+  hasHorizontalDividerBetween,
   isVisuallyBold,
   measureVisualBoldness,
   refineBlockInkBounds,
@@ -46,10 +50,12 @@ interface RawRun {
   along: number;
   perp: number;
   fontSize: number;
+  horizScale: number;
   fontFamily: FontFamily;
   familyConfidence: 'exact' | 'category' | 'unknown';
   fontWeight: number;
   bold: boolean;
+  isSyntheticBold: boolean;
   boldCertainty: 'explicit' | 'unknown';
   italic: boolean;
   underline: boolean;
@@ -157,6 +163,11 @@ export async function extractTextBlocksFromPage(
     const scaleX = Math.hypot(tx[0], tx[1]);
     const scaleY = Math.hypot(tx[2], tx[3]);
     const fontSize = Math.max(5, scaleY || scaleX || 12);
+    const rawHorizScale = scaleY > 0.5 && scaleX > 0.5 ? scaleX / scaleY : 1;
+    const horizScale =
+      Math.abs(rawHorizScale - 1) > 0.025 && rawHorizScale > 0.45 && rawHorizScale < 2.2
+        ? Math.round(rawHorizScale * 1000) / 1000
+        : 1;
 
     // Exact screen-space rotation angle along baseline (0° right, -90° up, 90° down, 180° left)
     const rotation =
@@ -206,6 +217,9 @@ export async function extractTextBlocksFromPage(
         Math.abs(r.fontSize - fontSize) <= 0.6
     );
     if (duplicate) {
+      if (!duplicate.bold) {
+        duplicate.isSyntheticBold = true;
+      }
       duplicate.bold = true;
       duplicate.fontWeight = Math.max(duplicate.fontWeight, 700);
       duplicate.boldCertainty = 'explicit';
@@ -273,10 +287,12 @@ export async function extractTextBlocksFromPage(
       along,
       perp,
       fontSize,
+      horizScale,
       fontFamily: meta.family,
       familyConfidence: meta.familyConfidence,
       fontWeight: meta.exactWeight,
       bold: meta.bold,
+      isSyntheticBold: false,
       boldCertainty: meta.boldCertainty,
       italic: meta.italic || isShearedItalic,
       underline: ul.underlined,
@@ -344,6 +360,7 @@ export async function extractTextBlocksFromPage(
         (r.visualBold.samples < 6 && fontAgg && isVisuallyBold(fontAgg, pageBaselineStem))
       ) {
         r.bold = true;
+        r.isSyntheticBold = true;
         r.fontWeight = Math.max(r.fontWeight, 700);
       }
     } else if (r.boldCertainty === 'unknown') {
@@ -450,16 +467,21 @@ export async function extractTextBlocksFromPage(
           !prev.underlineReliable ||
           !run.underlineReliable ||
           prev.underline === run.underline;
+        const sameHorizScale = Math.abs(prev.horizScale - run.horizScale) <= 0.04;
         const sameStyle =
           prev.fontFamily === run.fontFamily &&
           prev.bold === run.bold &&
+          prev.isSyntheticBold === run.isSyntheticBold &&
           prev.fontWeight === run.fontWeight &&
           prev.italic === run.italic &&
+          sameHorizScale &&
           sameUnderline;
         const sameBroadStyle =
           prev.fontFamily === run.fontFamily &&
           prev.bold === run.bold &&
+          prev.isSyntheticBold === run.isSyntheticBold &&
           prev.italic === run.italic &&
+          sameHorizScale &&
           sameUnderline &&
           Math.abs(prev.fontWeight - run.fontWeight) <= 100;
 
@@ -554,30 +576,99 @@ export async function extractTextBlocksFromPage(
   }
   await Promise.all(loadPromises);
 
-  // Precompute neighbor column bounds on the same visual line for horizontal ink-bound snapping
-  const neighborLimits = new Map<number, { leftLimit: number; rightLimit: number }>();
+  // Precompute BOTH horizontal (column) AND vertical (adjacent line) neighbor bounds
+  // so no block cover EVER clips a single pixel of an adjacent line or column!
+  const neighborLimits = new Map<
+    number,
+    { leftLimit: number; rightLimit: number; topLimit: number; bottomLimit: number }
+  >();
   for (let i = 0; i < grouped.length; i++) {
     const g = grouped[i];
     if (g.rotation !== 0) continue;
     let leftLimit = 0;
     let rightLimit = viewport.width - 1;
+    let topLimit = 0;
+    let bottomLimit = viewport.height - 1;
+
+    let closestAbove: RawRun | null = null;
+    let closestAboveGap = Infinity;
+    let closestBelow: RawRun | null = null;
+    let closestBelowGap = Infinity;
+
     for (let j = 0; j < grouped.length; j++) {
       if (i === j) continue;
       const other = grouped[j];
       if (other.rotation !== 0) continue;
+
       const tolY = Math.max(g.fontSize, other.fontSize) * 0.65;
-      if (Math.abs(other.baselineY - g.baselineY) > tolY) continue;
-      if (other.x + other.width <= g.x + 2) {
-        leftLimit = Math.max(leftLimit, other.x + other.width + 1.5);
-      } else if (other.x >= g.x + 2) {
-        rightLimit = Math.min(rightLimit, other.x - 1.5);
+      if (Math.abs(other.baselineY - g.baselineY) <= tolY) {
+        // Horizontal neighbor on the same visual line
+        if (other.x + other.width <= g.x + 2) {
+          leftLimit = Math.max(leftLimit, other.x + other.width + 0.8);
+        } else if (other.x >= g.x + 2) {
+          rightLimit = Math.min(rightLimit, other.x - 0.8);
+        }
+        continue;
+      }
+
+      // Check horizontal overlap for vertical neighbors
+      const ovLeft = Math.max(g.x - 2, other.x - 2);
+      const ovRight = Math.min(g.x + g.width + 2, other.x + other.width + 2);
+      if (ovRight <= ovLeft) continue;
+
+      if (other.baselineY < g.baselineY) {
+        const dy = g.baselineY - other.baselineY;
+        if (dy < closestAboveGap && dy <= Math.max(g.fontSize, other.fontSize) * 2.8) {
+          closestAboveGap = dy;
+          closestAbove = other;
+        }
+      } else {
+        const dy = other.baselineY - g.baselineY;
+        if (dy < closestBelowGap && dy <= Math.max(g.fontSize, other.fontSize) * 2.8) {
+          closestBelowGap = dy;
+          closestBelow = other;
+        }
       }
     }
-    neighborLimits.set(i, { leftLimit, rightLimit });
+
+    if (closestAbove) {
+      const x0 = Math.max(g.x, closestAbove.x);
+      const x1 = Math.min(g.x + g.width, closestAbove.x + closestAbove.width);
+      topLimit = findCleanVerticalSeparator(
+        sampleCanvas,
+        sampleScale,
+        x0,
+        Math.max(x0 + 4, x1),
+        closestAbove.baselineY,
+        closestAbove.fontSize,
+        g.baselineY,
+        g.fontSize,
+        g.bgColor,
+        g.textColor
+      );
+    }
+    if (closestBelow) {
+      const x0 = Math.max(g.x, closestBelow.x);
+      const x1 = Math.min(g.x + g.width, closestBelow.x + closestBelow.width);
+      bottomLimit = findCleanVerticalSeparator(
+        sampleCanvas,
+        sampleScale,
+        x0,
+        Math.max(x0 + 4, x1),
+        g.baselineY,
+        g.fontSize,
+        closestBelow.baselineY,
+        closestBelow.fontSize,
+        g.bgColor,
+        g.textColor
+      );
+    }
+
+    neighborLimits.set(i, { leftLimit, rightLimit, topLimit, bottomLimit });
   }
 
-  // Convert grouped runs to finalized TextBlocks with ink-verified bounds + exact font calibration
-  const blocks: TextBlock[] = grouped.map((g, idx) => {
+  // Convert grouped runs to finalized line TextBlocks with ink-verified bounds + exact font calibration
+  const lineBlocks: TextBlock[] = grouped.map((g, idx) => {
     const aabb = getRotatedBoxAabb(g.x, g.y, g.width, g.height, g.rotation);
     const colors = sampleBoxColors(
       sampleCanvas,
@@ -609,13 +700,20 @@ export async function extractTextBlocksFromPage(
       ? Math.max(g.height, g.fontSize * g.ascent + ul.offset + ul.thickness / 2 + 0.25)
       : g.height;
 
-    // Snap horizontal block bounds to real rendered canvas ink (fixes truncated boxes & trailing ghosting)
+    // Snap horizontal block bounds to real rendered canvas ink while strictly respecting vertical/horizontal neighbors
     let boxX = g.x;
     let boxY = g.y;
     let boxWidth = g.width;
     let boxHeight = rawHeight;
+    let origCoverRects: CoverRect[] | undefined;
+
     if (g.rotation === 0) {
-      const limits = neighborLimits.get(idx) ?? { leftLimit: 0, rightLimit: viewport.width - 1 };
+      const limits = neighborLimits.get(idx) ?? {
+        leftLimit: 0,
+        rightLimit: viewport.width - 1,
+        topLimit: 0,
+        bottomLimit: viewport.height - 1,
+      };
       const refined = refineBlockInkBounds(
         sampleCanvas,
         sampleScale,
@@ -629,12 +727,22 @@ export async function extractTextBlocksFromPage(
         colors.textColor,
         limits.leftLimit,
         limits.rightLimit,
-        ul.underlined
+        ul.underlined,
+        limits.topLimit,
+        limits.bottomLimit
       );
       boxX = refined.x;
       boxY = refined.y;
       boxWidth = refined.width;
       boxHeight = refined.height;
+      origCoverRects = [
+        {
+          x: refined.coverX,
+          y: refined.coverY,
+          width: refined.coverWidth,
+          height: refined.coverHeight,
+        },
+      ];
     }
 
     // Keep 0.1pt precision so small fonts (e.g. 8.2pt -> 8.5pt) never visibly jump in size
@@ -647,11 +755,13 @@ export async function extractTextBlocksFromPage(
         : undefined;
     const activeWebSlug = docFont?.webFontSlug ?? null;
 
-    // Calibrate against the ink-verified visual width so edited text matches canvas extent 1:1
-    const calibrationWidth =
-      g.rotation === 0
+    // For native embedded fonts, calibrate against raw PDF advance width (divided by horizScale)
+    // so tiny ink padding doesn't inject artificial letter-spacing on short words.
+    const rawVisualWidth =
+      g.rotation === 0 && !docFont?.hasEmbeddedData
         ? Math.max(3, boxX + boxWidth - g.baselineX - 0.6)
-        : boxWidth;
+        : g.width;
+    const calibrationWidth = rawVisualWidth / (g.horizScale || 1);
 
     const calibrated = calibrateFontAndSpacing(
       trimmedText,
@@ -676,6 +786,9 @@ export async function extractTextBlocksFromPage(
       origHeight: boxHeight,
       origBaselineX: g.baselineX,
       origBaselineY: g.baselineY,
+      origCoverRects,
+      horizScale: g.horizScale !== 1 ? g.horizScale : undefined,
+      isSyntheticBold: g.isSyntheticBold || undefined,
       rotation: g.rotation,
       origText: trimmedText,
       origFontSize: preciseFs,
@@ -714,8 +827,422 @@ export async function extractTextBlocksFromPage(
     };
   });
 
+  // Group multi-line wrapped prose paragraphs into unified editable paragraph blocks
+  const blocks = groupBlocksIntoParagraphs(lineBlocks, sampleCanvas, sampleScale);
   const isLikelyScan = totalNonSpaceChars < 12;
 
   return { blocks, isLikelyScan };
+}
+
+const LIST_PREFIX_RE = /^\s*(?:[•●▪◦‣⁃–—*]|\d{1,3}[.)]|[a-zA-Zа-яА-Я][.)]|-\s)/;
+
+function simulateWordWrapCount(
+  text: string,
+  maxWidth: number,
+  cssFont: string,
+  fontSize: number,
+  weight: number,
+  italic: boolean,
+  letterSpacing: number,
+  horizScale: number
+): string[] {
+  const words = text.split(/(\s+)/);
+  const lines: string[] = [];
+  let cur = '';
+  const measure = (s: string) =>
+    (measureTextWidthWithCss(s, cssFont, fontSize, weight, italic) +
+      Math.max(0, s.length - 1) * letterSpacing) *
+    horizScale;
+
+  for (const tok of words) {
+    const cand = cur + tok;
+    if (!cur || measure(cand) <= maxWidth) {
+      cur = cand;
+    } else {
+      lines.push(cur.trimEnd());
+      cur = tok.trimStart();
+    }
+  }
+  if (cur.length > 0) lines.push(cur.trimEnd());
+  return lines;
+}
+
+/**
+ * Group consecutive horizontally-aligned wrapped prose lines into unified editable
+ * multi-line paragraph blocks while keeping headings, table cells, key-value fields,
+ * list items, and distinct columns cleanly separated.
+ */
+export function groupBlocksIntoParagraphs(
+  blocks: TextBlock[],
+  sampleCanvas?: HTMLCanvasElement,
+  sampleScale = 1
+): TextBlock[] {
+  if (blocks.length < 2) return blocks;
+
+  // Work on indices sorted top-to-bottom, left-to-right
+  const order = blocks
+    .map((_, idx) => idx)
+    .sort(
+      (ia, ib) =>
+        blocks[ia].origBaselineY - blocks[ib].origBaselineY ||
+        blocks[ia].origX - blocks[ib].origX
+    );
+
+  // Detect blocks that sit next to another block on the same visual line (e.g. inline styled runs or key: value)
+  const hasCloseLeftNeighbor = new Set<number>();
+  const hasCloseRightNeighbor = new Set<number>();
+  for (let a = 0; a < blocks.length; a++) {
+    const ba = blocks[a];
+    if (ba.rotation !== 0) continue;
+    for (let b = 0; b < blocks.length; b++) {
+      if (a === b) continue;
+      const bb = blocks[b];
+      if (bb.rotation !== 0) continue;
+      const tolY = Math.max(ba.origFontSize, bb.origFontSize) * 0.55;
+      if (Math.abs(ba.origBaselineY - bb.origBaselineY) > tolY) continue;
+      const gapRight = bb.origX - (ba.origX + ba.origWidth);
+      if (gapRight >= -4 && gapRight <= ba.origFontSize * 2.8) {
+        hasCloseRightNeighbor.add(a);
+        hasCloseLeftNeighbor.add(b);
+      }
+    }
+  }
+
+  const used = new Set<number>();
+  const result: TextBlock[] = [];
+
+  for (let oi = 0; oi < order.length; oi++) {
+    const startIdx = order[oi];
+    if (used.has(startIdx)) continue;
+    const first = blocks[startIdx];
+
+    if (
+      first.rotation !== 0 ||
+      !first.origText.trim() ||
+      hasCloseLeftNeighbor.has(startIdx) ||
+      hasCloseRightNeighbor.has(startIdx)
+    ) {
+      used.add(startIdx);
+      result.push(first);
+      continue;
+    }
+
+    const groupIndices: number[] = [startIdx];
+    const lineGaps: number[] = [];
+    let paraLeft = first.origBaselineX;
+    let paraRight = first.origX + first.origWidth;
+    let paraCenter = first.origX + first.origWidth / 2;
+    let isCentered = false;
+    let hasFirstLineIndent = false;
+
+    // Greedily collect subsequent wrapped lines belonging to the same paragraph
+    while (true) {
+      const prevIdx = groupIndices[groupIndices.length - 1];
+      const prev = blocks[prevIdx];
+      const prevText = prev.origText.trim();
+      const fs = prev.origFontSize;
+
+      // Never merge if previous line ends with a colon (label/header)
+      if (prevText.endsWith(':')) break;
+
+      let bestNextIdx = -1;
+      let bestDy = Infinity;
+
+      for (let oj = oi + 1; oj < order.length; oj++) {
+        const candIdx = order[oj];
+        if (used.has(candIdx) || groupIndices.includes(candIdx)) continue;
+        const cand = blocks[candIdx];
+        if (cand.rotation !== 0 || !cand.origText.trim()) continue;
+
+        const dy = cand.origBaselineY - prev.origBaselineY;
+        if (dy < fs * 0.90) continue;
+        if (dy > fs * 1.72) break; // sorted by baselineY, so no closer line below
+
+        // Reject if candidate has a close same-line neighbor (key-value / mixed style row)
+        if (hasCloseLeftNeighbor.has(candIdx) || hasCloseRightNeighbor.has(candIdx)) {
+          continue;
+        }
+
+        // Exact style & font match
+        if (
+          cand.origDocFontId !== prev.origDocFontId ||
+          cand.origFontFamily !== prev.origFontFamily ||
+          cand.origFontWeight !== prev.origFontWeight ||
+          cand.origBold !== prev.origBold ||
+          cand.origItalic !== prev.origItalic ||
+          cand.origUnderline !== prev.origUnderline ||
+          Boolean(cand.isSyntheticBold) !== Boolean(prev.isSyntheticBold) ||
+          Math.abs((cand.horizScale ?? 1) - (prev.horizScale ?? 1)) > 0.03
+        ) {
+          continue;
+        }
+
+        const maxFs = Math.max(fs, cand.origFontSize);
+        if (Math.abs(cand.origFontSize - fs) > Math.max(0.35, maxFs * 0.04)) continue;
+        if (hexColorDistance(cand.origColor, prev.origColor) >= 38) continue;
+        if (hexColorDistance(cand.origBgColor, prev.origBgColor) >= 24) continue;
+
+        // Consistent leading across the paragraph (splits consecutive paragraphs cleanly!)
+        if (lineGaps.length > 0) {
+          const avgGap = lineGaps.reduce((s, v) => s + v, 0) / lineGaps.length;
+          if (Math.abs(dy - avgGap) > Math.max(1.8, avgGap * 0.16)) continue;
+        }
+
+        // Don't merge list items
+        if (LIST_PREFIX_RE.test(cand.origText)) continue;
+
+        // Alignment check: left-aligned (including first-line indent) OR centered
+        const candLeft = cand.origBaselineX;
+        const candRight = cand.origX + cand.origWidth;
+        const candCenter = cand.origX + cand.origWidth / 2;
+
+        const leftAligned = Math.abs(candLeft - paraLeft) <= maxFs * 0.55;
+        const firstIndentMatch =
+          groupIndices.length === 1 &&
+          paraLeft - candLeft >= maxFs * 0.6 &&
+          paraLeft - candLeft <= maxFs * 3.8 &&
+          Math.abs(prev.origX + prev.origWidth - candRight) <= maxFs * 3.0;
+        const centerAligned =
+          !leftAligned &&
+          !firstIndentMatch &&
+          Math.abs(candCenter - paraCenter) <= maxFs * 0.75 &&
+          prev.origWidth >= maxFs * 10;
+
+        if (!leftAligned && !firstIndentMatch && !centerAligned) continue;
+        if (isCentered && !centerAligned) continue;
+        if (!isCentered && groupIndices.length >= 2 && !leftAligned) continue;
+
+        // Ensure no OTHER block sits horizontally overlapping this column vertically between prev and cand
+        const colLeft = Math.min(paraLeft, cand.origX);
+        const colRight = Math.max(paraRight, candRight);
+        let blockedByOther = false;
+        for (let k = 0; k < blocks.length; k++) {
+          if (k === prevIdx || k === candIdx || groupIndices.includes(k)) continue;
+          const ob = blocks[k];
+          if (
+            ob.origBaselineY > prev.origBaselineY + 1 &&
+            ob.origBaselineY < cand.origBaselineY - 1 &&
+            ob.origX + ob.origWidth > colLeft + 2 &&
+            ob.origX < colRight - 2
+          ) {
+            blockedByOther = true;
+            break;
+          }
+        }
+        if (blockedByOther) continue;
+
+        // Check for horizontal table border / divider drawn on canvas between prev and cand
+        if (
+          sampleCanvas &&
+          hasHorizontalDividerBetween(
+            sampleCanvas,
+            sampleScale,
+            colLeft,
+            colRight,
+            prev.origBaselineY,
+            prev.origFontSize,
+            cand.origBaselineY,
+            cand.origFontSize,
+            prev.origBgColor
+          )
+        ) {
+          continue;
+        }
+
+        // Word-wrap proof: could cand's first word have easily fit on the end of prev?
+        const firstWord = cand.origText.trim().split(/\s+/)[0] || '';
+        const estFirstWordW =
+          cand.origText.length > 0
+            ? (firstWord.length / cand.origText.length) * cand.origWidth
+            : maxFs * 2;
+        const estColRight = Math.max(paraRight, candRight);
+        const prevEndsHyphen = /[-‐‑]$/.test(prevText);
+        const couldHaveFit =
+          !prevEndsHyphen &&
+          !centerAligned &&
+          prev.origX + prev.origWidth + maxFs * 0.25 + estFirstWordW < estColRight - maxFs * 1.15;
+
+        if (couldHaveFit) continue;
+
+        // Guard against merging very short 2-line standalone labels/fields
+        if (
+          groupIndices.length === 1 &&
+          prev.origWidth < maxFs * 10 &&
+          prevText.length < 18 &&
+          !prevEndsHyphen
+        ) {
+          continue;
+        }
+
+        if (dy < bestDy) {
+          bestDy = dy;
+          bestNextIdx = candIdx;
+          if (firstIndentMatch) {
+            hasFirstLineIndent = true;
+            paraLeft = candLeft;
+          }
+          if (centerAligned) {
+            isCentered = true;
+          }
+        }
+      }
+
+      if (bestNextIdx === -1) break;
+      const nextBlock = blocks[bestNextIdx];
+      groupIndices.push(bestNextIdx);
+      lineGaps.push(bestDy);
+      paraRight = Math.max(paraRight, nextBlock.origX + nextBlock.origWidth);
+      if (!isCentered && !hasFirstLineIndent) {
+        paraLeft = Math.min(paraLeft, nextBlock.origBaselineX);
+      }
+      paraCenter =
+        groupIndices.reduce(
+          (s, idx) => s + blocks[idx].origX + blocks[idx].origWidth / 2,
+          0
+        ) / groupIndices.length;
+    }
+
+    const totalChars = groupIndices.reduce(
+      (s, idx) => s + blocks[idx].origText.trim().length,
+      0
+    );
+
+    // Only finalize as a paragraph when it has >= 2 lines and substantial prose
+    // (or >= 3 stacked wrapped lines), avoiding merging tiny 2-line short captions.
+    const shouldMerge =
+      groupIndices.length >= 3 ||
+      (groupIndices.length === 2 &&
+        totalChars >= 36 &&
+        blocks[groupIndices[0]].origWidth >= blocks[groupIndices[0]].origFontSize * 11 &&
+        !hasFirstLineIndent);
+
+    if (!shouldMerge) {
+      used.add(startIdx);
+      result.push(first);
+      continue;
+    }
+
+    const lines = groupIndices.map((idx) => blocks[idx]);
+    for (const idx of groupIndices) used.add(idx);
+
+    const firstLine = lines[0];
+    const lastLine = lines[lines.length - 1];
+    const fs = firstLine.origFontSize;
+    const avgGap = lineGaps.reduce((s, v) => s + v, 0) / lineGaps.length;
+    const lineHeightRatio = Math.round((avgGap / fs) * 1000) / 1000;
+
+    const minX = Math.min(...lines.map((l) => l.origX));
+    const maxRight = Math.max(...lines.map((l) => l.origX + l.origWidth));
+    const minBaselineX = Math.min(...lines.map((l) => l.origBaselineX));
+    const paraWidth = Math.max(4, maxRight - minX);
+    const paraHeight = Math.max(
+      firstLine.origHeight,
+      lastLine.origY + lastLine.origHeight - firstLine.origY
+    );
+
+    // Build tight per-line cover rects with sealed internal seams between lines of THIS paragraph,
+    // while keeping outer top/bottom/right edges strictly clamped so neighboring blocks & icons are untouched!
+    const coverRects: CoverRect[] = lines.map((l) => {
+      const base = l.origCoverRects?.[0];
+      return base
+        ? { ...base }
+        : { x: l.origX - 0.5, y: l.origY - 0.3, width: l.origWidth + 1.0, height: l.origHeight + 0.6 };
+    });
+    for (let i = 0; i < coverRects.length - 1; i++) {
+      const upper = coverRects[i];
+      const lower = coverRects[i + 1];
+      const upperBot = upper.y + upper.height;
+      if (lower.y > upperBot) {
+        const mid = (upperBot + lower.y) / 2;
+        upper.height = mid - upper.y + 0.3;
+        const nextBot = lower.y + lower.height;
+        lower.y = mid - 0.3;
+        lower.height = Math.max(2, nextBot - lower.y);
+      }
+    }
+
+    // Use median letterSpacing of non-last lines (or 0 if embedded font matches cleanly)
+    const nonLastSpacings = lines.slice(0, -1).map((l) => l.origLetterSpacing);
+    nonLastSpacings.sort((a, b) => a - b);
+    const paraSpacing =
+      nonLastSpacings.length > 0
+        ? nonLastSpacings[Math.floor(nonLastSpacings.length / 2)]
+        : firstLine.origLetterSpacing;
+
+    // Decide whether space-joined flowing prose wraps identically to the original lines
+    // (zero visual jump on click + true live reflow!) or preserve explicit '\n' breaks
+    const cssFont = getResolvedCssFontFamily(
+      firstLine.origFontFamily,
+      firstLine.origDocFontId,
+      firstLine.origWebFontSlug,
+      firstLine.origFontWeight,
+      firstLine.origItalic
+    );
+    const joinedProse = lines
+      .map((l, i) => {
+        const t = l.origText.trim();
+        if (i < lines.length - 1 && /[a-zA-Zа-яА-ЯёЁ]-$/.test(t)) {
+          return t;
+        }
+        return i < lines.length - 1 ? t + ' ' : t;
+      })
+      .join('')
+      .replace(/([a-zA-Zа-яА-ЯёЁ])-\s+/g, '$1- ');
+
+    const simulated = simulateWordWrapCount(
+      joinedProse,
+      paraWidth + fs * 0.25,
+      cssFont,
+      fs,
+      firstLine.origFontWeight,
+      firstLine.origItalic,
+      paraSpacing,
+      firstLine.horizScale ?? 1
+    );
+
+    const exactLineMatch =
+      !isCentered &&
+      !hasFirstLineIndent &&
+      simulated.length === lines.length &&
+      simulated.every((simLine, idx) => {
+        const origFirst = lines[idx].origText.trim().split(/\s+/)[0] || '';
+        const simFirst = simLine.trim().split(/\s+/)[0] || '';
+        return origFirst === simFirst;
+      });
+
+    const finalText = exactLineMatch
+      ? joinedProse
+      : lines.map((l) => l.origText.trim()).join('\n');
+
+    const anyTextured = lines.some((l) => l.isTexturedBg);
+
+    result.push({
+      ...firstLine,
+      id: `para-${firstLine.id}`,
+      origX: minX,
+      origY: firstLine.origY,
+      origWidth: paraWidth,
+      origHeight: paraHeight,
+      origBaselineX: minBaselineX,
+      origBaselineY: firstLine.origBaselineY,
+      origCoverRects: coverRects,
+      isParagraph: true,
+      lineHeightRatio,
+      textAlign: isCentered ? 'center' : 'left',
+      origText: finalText,
+      origLetterSpacing: paraSpacing,
+      isTexturedBg: anyTextured,
+      text: finalText,
+      x: minX,
+      y: firstLine.origY,
+      width: paraWidth,
+      height: paraHeight,
+      letterSpacing: paraSpacing,
+      coverMode: anyTextured ? 'inpaint' : 'auto-solid',
+      inpaintDataUrl: undefined,
+    });
+  }
+
+  return result;
 }
 

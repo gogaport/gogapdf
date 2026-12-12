@@ -276,20 +276,26 @@ export const useEditorStore = create<EditorState>((set, get) => ({
   },
 
   setPageTextBlocks: (pageIndex, blocks, isLikelyScan) =>
-    set((s) => ({
-      textBlocks: {
-        ...s.textBlocks,
-        // Don't overwrite if user already ran OCR or edited blocks on this page
-        [pageIndex]: s.textBlocks[pageIndex]?.length ? s.textBlocks[pageIndex] : blocks,
-      },
-      documentFonts: listDocumentFontsForUi(),
-      fontRevision: s.fontRevision + 1,
-      pages: s.pages.map((p) =>
-        p.pageIndex === pageIndex
-          ? { ...p, isLikelyScan, textCount: blocks.length }
-          : p
-      ),
-    })),
+    set((s) => {
+      const existing = s.textBlocks[pageIndex];
+      const keepExisting = Boolean(existing && existing.length > 0);
+      return {
+        textBlocks: {
+          ...s.textBlocks,
+          // Don't overwrite if user already ran OCR or preloaded Clean Scan blocks on this page
+          [pageIndex]: keepExisting ? existing! : blocks,
+        },
+        documentFonts: listDocumentFontsForUi(),
+        fontRevision: s.fontRevision + 1,
+        pages: s.pages.map((p) =>
+          p.pageIndex === pageIndex
+            ? keepExisting
+              ? { ...p, isLikelyScan: false, textCount: existing!.length }
+              : { ...p, isLikelyScan, textCount: blocks.length }
+            : p
+        ),
+      };
+    }),
 
   appendOcrBlocks: (pageIndex, blocks) => {
     const s = get();

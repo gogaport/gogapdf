@@ -14,6 +14,8 @@ import {
   ensureBrowserFontLoaded,
 } from './fontManager';
 
+import { groupBlocksIntoParagraphs } from './textGrouping';
+
 export interface OcrProgressEvent {
   phase: 'init' | 'lang' | 'recognize';
   progress: number; // 0..1
@@ -188,6 +190,14 @@ export async function runOcrOnPage(
         origHeight: l.height,
         origBaselineX: l.x,
         origBaselineY: l.baselineY,
+        origCoverRects: [
+          {
+            x: Math.max(0, l.x - 0.5),
+            y: Math.max(0, l.y - 0.35),
+            width: l.width + 1.0,
+            height: l.height + 0.7,
+          },
+        ],
         rotation: 0,
         origText: l.text,
         origFontSize: l.fontSize,
@@ -223,8 +233,9 @@ export async function runOcrOnPage(
       };
     });
 
+    const grouped = groupBlocksIntoParagraphs(extracted, canvas, ocrScale);
     onProgress?.({ phase: 'recognize', progress: 1 });
-    return extracted;
+    return grouped;
   } finally {
     await worker.terminate();
   }

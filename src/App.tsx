@@ -16,13 +16,17 @@ import { TopBar } from './components/TopBar';
 import { PageCanvas } from './components/PageCanvas';
 import { PageThumbnails } from './components/PageThumbnails';
 import { SignatureModal } from './components/SignatureModal';
+import { PhotoToPdfModal } from './components/PhotoToPdfModal';
 import { ToastContainer } from './components/ToastContainer';
+import type { PhotoBuildResult } from './engine/photoToPdf';
 
 export default function App() {
   const [pdfDoc, setPdfDoc] = useState<PDFDocumentProxy | null>(null);
   const [docId, setDocId] = useState(0);
   const [isLoadingFile, setIsLoadingFile] = useState(false);
   const [globalDragOver, setGlobalDragOver] = useState(false);
+  const [photoModalOpen, setPhotoModalOpen] = useState(false);
+  const [photoInitialFiles, setPhotoInitialFiles] = useState<File[] | null>(null);
   const workspaceRef = useRef<HTMLElement>(null);
 
   const locale = useEditorStore((s) => s.locale);
@@ -81,8 +85,53 @@ export default function App() {
     [initDocument, setZoom]
   );
 
+  const handleOpenPhotoToPdf = useCallback(
+    (files?: File[]) => {
+      if (pdfDoc) {
+        const edits = useEditorStore.getState().getEditsCount();
+        if (
+          edits > 0 &&
+          !window.confirm(getT(useEditorStore.getState().locale).confirmClose)
+        ) {
+          return;
+        }
+      }
+      setPhotoInitialFiles(files && files.length > 0 ? files : null);
+      setPhotoModalOpen(true);
+    },
+    [pdfDoc]
+  );
+
+  const handlePhotoPdfGenerated = useCallback(
+    async (result: PhotoBuildResult) => {
+      const loaded = await loadBytesAsPdf(result.pdfBytes, result.fileName);
+      await hydrateLoadedPdf(loaded.pdfDoc, loaded.rawBytes, loaded.fileName);
+      if (result.preloadedBlocks) {
+        for (const [pageKey, blocks] of Object.entries(result.preloadedBlocks)) {
+          if (blocks.length > 0) {
+            appendOcrBlocks(Number(pageKey), blocks);
+          }
+        }
+      }
+      addToast(
+        getT(useEditorStore.getState().locale).photoSuccessToast(
+          result.recognizedLinesCount
+        ),
+        'success'
+      );
+    },
+    [hydrateLoadedPdf, appendOcrBlocks, addToast]
+  );
+
   const handleFileSelected = useCallback(
     async (file: File) => {
+      const isImage =
+        file.type.startsWith('image/') ||
+        /\.(png|jpe?g|webp|bmp)$/i.test(file.name);
+      if (isImage) {
+        handleOpenPhotoToPdf([file]);
+        return;
+      }
       if (pdfDoc) {
         const edits = useEditorStore.getState().getEditsCount();
         if (
@@ -103,7 +152,7 @@ export default function App() {
         setIsLoadingFile(false);
       }
     },
-    [pdfDoc, hydrateLoadedPdf, addToast]
+    [pdfDoc, handleOpenPhotoToPdf, hydrateLoadedPdf, addToast]
   );
 
   const handleTrySample = useCallback(async () => {
@@ -425,8 +474,18 @@ export default function App() {
       <>
         <Dropzone
           onFileSelected={handleFileSelected}
+          onOpenPhotoToPdf={handleOpenPhotoToPdf}
           onTrySample={handleTrySample}
           isLoading={isLoadingFile}
+        />
+        <PhotoToPdfModal
+          open={photoModalOpen}
+          initialFiles={photoInitialFiles}
+          onClose={() => {
+            setPhotoModalOpen(false);
+            setPhotoInitialFiles(null);
+          }}
+          onGenerated={handlePhotoPdfGenerated}
         />
         <ToastContainer />
       </>
@@ -447,8 +506,18 @@ export default function App() {
       onDrop={(e) => {
         e.preventDefault();
         setGlobalDragOver(false);
-        const f = e.dataTransfer.files?.[0];
-        if (f) handleFileSelected(f);
+        const files = e.dataTransfer.files;
+        if (!files || files.length === 0) return;
+        const list = Array.from(files);
+        const first = list[0];
+        const isImage =
+          first.type.startsWith('image/') ||
+          /\.(png|jpe?g|webp|bmp)$/i.test(first.name);
+        if (isImage) {
+          handleOpenPhotoToPdf(list);
+        } else {
+          handleFileSelected(first);
+        }
       }}
       className="relative h-screen flex flex-col bg-[#fafafa] dark:bg-[#09090b] text-zinc-900 dark:text-[#fafafa] overflow-hidden"
     >
@@ -456,6 +525,7 @@ export default function App() {
         onCloseFile={handleCloseFile}
         onInsertImage={handleInsertImage}
         onRunOcrActivePage={() => handleRunOcr(activePageIndex)}
+        onOpenPhotoToPdf={() => handleOpenPhotoToPdf()}
         onExport={handleExport}
         onFitWidth={handleFitWidth}
       />
@@ -507,6 +577,15 @@ export default function App() {
       )}
 
       <SignatureModal onConfirm={handleInsertSignature} />
+      <PhotoToPdfModal
+        open={photoModalOpen}
+        initialFiles={photoInitialFiles}
+        onClose={() => {
+          setPhotoModalOpen(false);
+          setPhotoInitialFiles(null);
+        }}
+        onGenerated={handlePhotoPdfGenerated}
+      />
       <ToastContainer />
     </div>
   );

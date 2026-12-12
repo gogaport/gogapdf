@@ -4,6 +4,13 @@ export type FontFamily = 'arial' | 'times' | 'modern' | 'georgia' | 'mono';
 export type CoverMode = 'auto-solid' | 'inpaint' | 'custom' | 'transparent';
 export type ToolType = 'select' | 'text' | 'whiteout' | 'image' | 'signature';
 
+export interface CoverRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
 export interface DocumentFontInfo {
   id: string;
   pdfFontName: string;
@@ -16,6 +23,7 @@ export interface DocumentFontInfo {
   webFontSlug: string | null;
   hasEmbeddedData: boolean;
   canEmbedInPdf: boolean;
+  isTrueType: boolean;
   glyphCount: number;
 }
 
@@ -31,6 +39,18 @@ export interface TextBlock {
   origHeight: number;
   origBaselineX: number;
   origBaselineY: number;
+  /** Exact neighbor-clamped cover rect(s) that erase original ink without clipping adjacent lines */
+  origCoverRects?: CoverRect[];
+  /** True when multi-line prose was grouped into a single editable flowing paragraph */
+  isParagraph?: boolean;
+  /** Measured baseline-to-baseline ratio (e.g. 1.16..1.45) for exact multi-line spacing */
+  lineHeightRatio?: number;
+  /** Detected paragraph text alignment */
+  textAlign?: 'left' | 'center' | 'right';
+  /** Horizontal text matrix scale ratio (scaleX / scaleY, default 1.0) */
+  horizScale?: number;
+  /** True when PDF simulated bold on a regular embedded font via Tr=2 stroke or double-strike */
+  isSyntheticBold?: boolean;
   /** CSS clockwise rotation in degrees (0 = horizontal, -90 = bottom-to-top, 90 = top-to-bottom, 180 = inverted) */
   rotation: number;
   origText: string;

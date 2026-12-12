@@ -380,7 +380,13 @@ function readToUnicodeEntries(
 
   const rawMap = toUnicode._map;
   if (rawMap) {
-    if (Array.isArray(rawMap)) {
+    if (rawMap instanceof Map) {
+      for (const [rawCc, rawVal] of rawMap.entries()) {
+        const cc = typeof rawCc === 'number' ? rawCc : Number(rawCc);
+        const str = decodeToUnicodeValue(rawVal);
+        if (!Number.isNaN(cc) && str) entries.push([cc, str]);
+      }
+    } else if (Array.isArray(rawMap)) {
       for (let cc = 0; cc < rawMap.length; cc++) {
         const str = decodeToUnicodeValue(rawMap[cc]);
         if (str) entries.push([cc, str]);
@@ -1184,11 +1190,20 @@ export function rebuildEmbeddedSfnt(fontObj: PdfJsFontLike): RebuiltSfnt | null 
       const fc = getNumericMapValue(fontObj.toFontChar, cc);
       if (fc !== undefined && fc !== cp) remappedFontChars.add(fc);
       let gid = fc !== undefined ? existingCmap.get(fc) : undefined;
+      if (!gid && fc !== undefined && fc < 0x100) {
+        gid = existingCmap.get(0xf000 + fc);
+      }
       if (!gid) {
         gid = existingCmap.get(cc);
       }
+      if (!gid && cc < 0x100) {
+        gid = existingCmap.get(0xf000 + cc);
+      }
       if (!gid) {
         gid = existingCmap.get(cp);
+      }
+      if (!gid && fontObj.composite && fc === undefined && cc > 0 && cc < numGlyphs) {
+        gid = cc;
       }
       if (gid && !unicodeToGid.has(cp) && isValidPrintableGlyph(cp, gid, cc)) {
         unicodeToGid.set(cp, gid);
@@ -1203,7 +1218,9 @@ export function rebuildEmbeddedSfnt(fontObj: PdfJsFontLike): RebuiltSfnt | null 
       for (let cc = 32; cc <= 255; cc++) {
         const fc = getNumericMapValue(fontObj.toFontChar, cc);
         if (fc === undefined) continue;
-        const gid = existingCmap.get(fc);
+        const gid =
+          existingCmap.get(fc) ??
+          (fc < 0x100 ? existingCmap.get(0xf000 + fc) : undefined);
         if (!gid || gid <= 0 || gid >= numGlyphs) continue;
         const cp = cc >= 0x80 && cc <= 0x9f ? WIN_ANSI_EXTRA[cc] : cc;
         if (!cp || cp < 32) continue;
@@ -1257,17 +1274,22 @@ export function rebuildEmbeddedSfnt(fontObj: PdfJsFontLike): RebuiltSfnt | null 
     }
 
     // Step 2.5: Reject shared/duplicate stub glyphs within the same script (ASCII or Cyrillic)!
-    // No 3+ distinct ASCII chars (0x21..0x7E) or Cyrillic letters can validly share the same
-    // GID or outline. For pairs (length === 2), allow legitimate geometric lookalikes like I/l/|.
+    // Allow legitimate geometric lookalikes (I/l/|, O/0) AND case-equivalent pairs (A/a, Б/б)
+    // used in all-caps / small-caps / unicase display fonts so they are NEVER wiped out!
     const isLegitimateLookalikePair = (cps: number[]): boolean => {
       if (cps.length !== 2) return false;
       const a = Math.min(cps[0], cps[1]);
       const b = Math.max(cps[0], cps[1]);
-      // I (0x49) / l (0x6C) / | (0x7C)
+      // Case-equivalent pair (e.g. A/a, Б/б in all-caps/unicase fonts)
+      if (String.fromCodePoint(a).toLowerCase() === String.fromCodePoint(b).toLowerCase()) {
+        return true;
+      }
+      // I (0x49) / l (0x6C) / | (0x7C) and 0 (0x30) / O (0x4F)
       return (
         (a === 0x49 && b === 0x6c) ||
         (a === 0x49 && b === 0x7c) ||
-        (a === 0x6c && b === 0x7c)
+        (a === 0x6c && b === 0x7c) ||
+        (a === 0x30 && b === 0x4f)
       );
     };
     const poisonedGids = new Set<number>();
@@ -1459,11 +1481,17 @@ export function rebuildEmbeddedSfnt(fontObj: PdfJsFontLike): RebuiltSfnt | null 
         spaceGid = newGid;
       }
     } else if (spaceGid === 0 && cffCharStrings) {
-      // CFF font: find an existing empty glyph with reasonable space advance width
+      // CFF font: find an existing empty glyph with matching space advance width;
+      // if none within 15%, reuse any unmapped empty glyph and repair its hmtx width!
       let bestGid = 0;
       let bestDiff = Infinity;
+      let anyEmptyUnmappedGid = 0;
+      const mappedGidSet = new Set(unicodeToGid.values());
       for (let gid = 1; gid < Math.min(numGlyphs, cffCharStrings.length); gid++) {
         if (!isEmptyGlyph(gid)) continue;
+        if (!mappedGidSet.has(gid) && anyEmptyUnmappedGid === 0) {
+          anyEmptyUnmappedGid = gid;
+        }
         const adv = advanceWidths[gid] ?? 0;
         if (adv <= 0) continue;
         const diff = Math.abs(adv - targetSpaceAdvW);
@@ -1472,7 +1500,13 @@ export function rebuildEmbeddedSfnt(fontObj: PdfJsFontLike): RebuiltSfnt | null 
           bestGid = gid;
         }
       }
-      spaceGid = bestGid;
+      if (bestGid > 0) {
+        spaceGid = bestGid;
+      } else if (anyEmptyUnmappedGid > 0) {
+        spaceGid = anyEmptyUnmappedGid;
+        advanceWidths[spaceGid] = targetSpaceAdvW;
+        hmtxDirty = true;
+      }
     }
 
     if (hmtxDirty) {

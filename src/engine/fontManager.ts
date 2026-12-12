@@ -319,14 +319,15 @@ export function calibrateFontAndSpacing(
   }
 
   // Calibrate subtle letter-spacing only if width differs meaningfully (e.g. tracked titles,
-  // justified lines, Tz horizontal scaling, or remeasured fallback fonts).
-  // Skip calibration if a non-native web font hasn't finished downloading yet so we don't bake
-  // wrong spacing calculated against the temporary fallback font.
+  // justified lines, or remeasured fallback fonts).
+  // For native embedded fonts, require a wider threshold (>=5% over >=4 chars) so exact embedded
+  // glyph advances are never distorted by tiny box rounding.
   let letterSpacing = 0;
   const charGaps = Math.max(1, text.length - 1);
-  if (bestMeasured > 0 && text.length >= 3 && (hasNativeCanvasFont || !webFontSlug)) {
+  const minChars = docFont?.hasEmbeddedData ? 4 : 3;
+  if (bestMeasured > 0 && text.length >= minChars && (hasNativeCanvasFont || !webFontSlug)) {
     const ratio = targetWidth / bestMeasured;
-    const minDiff = docFont?.hasEmbeddedData ? 0.035 : 0.025;
+    const minDiff = docFont?.hasEmbeddedData ? 0.05 : 0.025;
     if (Math.abs(ratio - 1) > minDiff && ratio > 0.72 && ratio < 1.45) {
       const rawSpacing = (targetWidth - bestMeasured) / charGaps;
       const maxNeg = -Math.min(0.6, fontSize * 0.055);

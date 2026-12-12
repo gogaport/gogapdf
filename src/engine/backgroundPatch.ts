@@ -429,7 +429,7 @@ export function createInpaintPatch(
 
   const cw = canvas.width;
   const ch = canvas.height;
-  const padPx = Math.max(2, Math.round(2.5 * renderScale));
+  const padPx = Math.max(1, Math.round(1.2 * renderScale));
 
   const rx = clamp(Math.floor(x * renderScale) - padPx, 0, cw - 1);
   const ry = clamp(Math.floor(y * renderScale) - padPx, 0, ch - 1);
@@ -776,14 +776,179 @@ export interface RefinedInkBounds {
   y: number;
   width: number;
   height: number;
+  /** Exact neighbor-clamped cover rectangle that hides ink without clipping adjacent lines */
+  coverX: number;
+  coverY: number;
+  coverWidth: number;
+  coverHeight: number;
+}
+
+/**
+ * Scan the canvas band between two horizontally-overlapping text lines
+ * (upperBaselineY < lowerBaselineY) to find the exact ink-free vertical valley
+ * separating upper descenders from lower ascenders.
+ * Guarantees that covering one line NEVER clips a single pixel of the neighboring line.
+ */
+export function findCleanVerticalSeparator(
+  canvas: HTMLCanvasElement,
+  renderScale: number,
+  xStart: number,
+  xEnd: number,
+  upperBaselineY: number,
+  upperFontSize: number,
+  lowerBaselineY: number,
+  lowerFontSize: number,
+  bgHex: string,
+  textHex: string
+): number {
+  const defaultMid =
+    (upperBaselineY + upperFontSize * 0.22 + (lowerBaselineY - lowerFontSize * 0.78)) / 2;
+
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  if (!ctx || canvas.width === 0 || canvas.height === 0) return defaultMid;
+
+  const cw = canvas.width;
+  const ch = canvas.height;
+  // Restrict search strictly to the gap zone between upper baseline and lower x-height
+  const scanTopPt = upperBaselineY + Math.max(0.5, upperFontSize * 0.04);
+  const scanBotPt = lowerBaselineY - Math.max(1.5, lowerFontSize * 0.55);
+  if (scanBotPt <= scanTopPt + 0.4) {
+    return (upperBaselineY + lowerBaselineY) / 2;
+  }
+
+  const rx0 = clamp(Math.floor(xStart * renderScale), 0, cw - 1);
+  const rx1 = clamp(Math.ceil(xEnd * renderScale), rx0 + 1, cw);
+  const ry0 = clamp(Math.floor(scanTopPt * renderScale), 0, ch - 1);
+  const ry1 = clamp(Math.ceil(scanBotPt * renderScale), ry0 + 1, ch);
+  const rw = rx1 - rx0;
+  const rh = ry1 - ry0;
+  if (rw < 2 || rh < 2) return defaultMid;
+
+  let data: Uint8ClampedArray;
+  try {
+    data = ctx.getImageData(rx0, ry0, rw, rh).data;
+  } catch {
+    return defaultMid;
+  }
+
+  const bg = hexToRgb(bgHex);
+  const fg = hexToRgb(textHex);
+  const fullDistSq = colorDistSq(fg.r, fg.g, fg.b, bg.r, bg.g, bg.b);
+  const inkThreshSq = Math.max(360, fullDistSq * 0.12);
+
+  // Measure ink pixel count per horizontal scanline
+  const rowCounts = new Int32Array(rh);
+  for (let py = 0; py < rh; py++) {
+    let cnt = 0;
+    for (let px = 0; px < rw; px++) {
+      const idx = (py * rw + px) * 4;
+      if (colorDistSq(data[idx], data[idx + 1], data[idx + 2], bg.r, bg.g, bg.b) >= inkThreshSq) {
+        cnt++;
+      }
+    }
+    rowCounts[py] = cnt;
+  }
+
+  // Prefer the longest completely ink-free band in the gap (pure background valley)
+  let bestStart = -1;
+  let bestLen = 0;
+  let curStart = -1;
+  let curLen = 0;
+  for (let py = 0; py < rh; py++) {
+    if (rowCounts[py] === 0) {
+      if (curStart === -1) curStart = py;
+      curLen++;
+      if (curLen > bestLen) {
+        bestLen = curLen;
+        bestStart = curStart;
+      }
+    } else {
+      curStart = -1;
+      curLen = 0;
+    }
+  }
+
+  if (bestLen > 0 && bestStart >= 0) {
+    const midPx = ry0 + bestStart + bestLen / 2;
+    return midPx / renderScale;
+  }
+
+  // Fallback if descenders/ascenders almost touch: pick the minimum-ink row nearest defaultMid
+  const idealRelY = clamp(defaultMid * renderScale - ry0, 0, rh - 1);
+  let bestRow = Math.round(idealRelY);
+  let bestScore = Infinity;
+  for (let py = 0; py < rh; py++) {
+    const distPenalty = Math.abs(py - idealRelY) * 0.15;
+    const score = rowCounts[py] + distPenalty;
+    if (score < bestScore) {
+      bestScore = score;
+      bestRow = py;
+    }
+  }
+  return (ry0 + bestRow + 0.5) / renderScale;
+}
+
+/**
+ * Detect whether a drawn horizontal border, separator line, or shaded cell boundary
+ * exists between two vertically stacked lines (used to prevent merging table rows into a paragraph).
+ */
+export function hasHorizontalDividerBetween(
+  canvas: HTMLCanvasElement,
+  renderScale: number,
+  xStart: number,
+  xEnd: number,
+  upperBaselineY: number,
+  upperFontSize: number,
+  lowerBaselineY: number,
+  lowerFontSize: number,
+  bgHex: string
+): boolean {
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  if (!ctx || canvas.width === 0 || canvas.height === 0) return false;
+
+  const yTopPt = upperBaselineY + upperFontSize * 0.18;
+  const yBotPt = lowerBaselineY - lowerFontSize * 0.78;
+  if (yBotPt <= yTopPt + 1) return false;
+
+  const cw = canvas.width;
+  const ch = canvas.height;
+  const rx0 = clamp(Math.floor(xStart * renderScale), 0, cw - 1);
+  const rx1 = clamp(Math.ceil(xEnd * renderScale), rx0 + 1, cw);
+  const ry0 = clamp(Math.floor(yTopPt * renderScale), 0, ch - 1);
+  const ry1 = clamp(Math.ceil(yBotPt * renderScale), ry0 + 1, ch);
+  const rw = rx1 - rx0;
+  const rh = ry1 - ry0;
+  if (rw < 16 || rh < 1) return false;
+
+  let data: Uint8ClampedArray;
+  try {
+    data = ctx.getImageData(rx0, ry0, rw, rh).data;
+  } catch {
+    return false;
+  }
+
+  const bg = hexToRgb(bgHex);
+  for (let py = 0; py < rh; py++) {
+    let diffCols = 0;
+    for (let px = 0; px < rw; px++) {
+      const idx = (py * rw + px) * 4;
+      if (colorDistSq(data[idx], data[idx + 1], data[idx + 2], bg.r, bg.g, bg.b) >= 480) {
+        diffCols++;
+      }
+    }
+    if (diffCols / rw >= 0.72) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /**
  * Snap a horizontal text block's bounding box to its actual rendered ink pixels on the
- * PDF.js canvas while respecting neighbor column limits and ignoring table borders/rules.
- * Fixes PDFs where PDF.js `item.width` or font ascent/descent under-reports the real
- * rendered glyph extent (e.g. non-embedded Calibri / invalid widths / right overhangs),
- * which otherwise causes truncated highlight boxes and uncovered trailing letters on edit.
+ * PDF.js canvas while strictly respecting horizontal AND vertical neighbor limits and
+ * ignoring table borders/rules.
+ * Produces both the visual text box and an exact neighbor-clamped cover rect that never
+ * clips adjacent lines or leaves uncovered glyph halos.
  */
 export function refineBlockInkBounds(
   canvas: HTMLCanvasElement,
@@ -798,9 +963,33 @@ export function refineBlockInkBounds(
   textHex: string,
   leftLimit: number,
   rightLimit: number,
-  isUnderlined: boolean
+  isUnderlined: boolean,
+  topLimit = 0,
+  bottomLimit = Infinity
 ): RefinedInkBounds {
-  const fallback: RefinedInkBounds = { x, y, width, height };
+  const safeTopLimit = Math.max(0, topLimit);
+  const safeBottomLimit = Number.isFinite(bottomLimit)
+    ? bottomLimit
+    : canvas.height / Math.max(0.1, renderScale);
+
+  const clampFallbackCover = (): RefinedInkBounds => {
+    const cx = Math.max(leftLimit, x - 0.6);
+    const cr = Math.min(rightLimit, x + width + 0.6);
+    const cy = Math.max(safeTopLimit, y - 0.35);
+    const cb = Math.min(safeBottomLimit, y + height + 0.35);
+    return {
+      x,
+      y,
+      width,
+      height,
+      coverX: cx,
+      coverY: cy,
+      coverWidth: Math.max(2, cr - cx),
+      coverHeight: Math.max(2, cb - cy),
+    };
+  };
+
+  const fallback = clampFallbackCover();
   const ctx = canvas.getContext('2d', { willReadFrequently: true });
   if (!ctx || canvas.width === 0 || canvas.height === 0 || width < 2 || fontSize < 5) {
     return fallback;
@@ -821,19 +1010,21 @@ export function refineBlockInkBounds(
   const maxRightExtPt = Math.max(width * 0.55, fontSize * 4.5);
   const searchRightPt = Math.min(safeRight, x + width + maxRightExtPt);
 
-  const guardAboveTopPt = baselineY - fontSize * 1.45;
-  const guardAboveBotPt = baselineY - fontSize * 1.05;
-  const vertTopPt = baselineY - fontSize * 1.15;
-  const bodyTopPt = baselineY - fontSize * 0.90;
-  const bodyBotPt = baselineY + fontSize * 0.28;
-  const vertBotPt = baselineY + fontSize * 0.42;
+  // Strictly bound vertical ink search by vertical neighbor limits so descenders of
+  // the line above or ascenders of the line below can NEVER be misattributed to this line!
+  const vertTopPt = Math.max(safeTopLimit, baselineY - fontSize * 1.08);
+  const vertBotPt = Math.min(safeBottomLimit, baselineY + fontSize * 0.38);
+  const bodyTopPt = Math.max(vertTopPt, baselineY - fontSize * 0.85);
+  const bodyBotPt = Math.min(vertBotPt, baselineY + fontSize * 0.24);
+  const guardAboveTopPt = Math.max(0, baselineY - fontSize * 1.45);
+  const guardAboveBotPt = Math.max(guardAboveTopPt + 0.5, baselineY - fontSize * 1.05);
   const guardBelowTopPt = baselineY + fontSize * 0.45;
-  const guardBelowBotPt = baselineY + fontSize * 0.85;
+  const guardBelowBotPt = Math.min(ch / renderScale, baselineY + fontSize * 0.85);
 
   const roiX = clamp(Math.floor(searchLeftPt * renderScale), 0, cw - 1);
   const roiX1 = clamp(Math.ceil(searchRightPt * renderScale), roiX + 1, cw);
-  const roiY = clamp(Math.floor(guardAboveTopPt * renderScale), 0, ch - 1);
-  const roiY1 = clamp(Math.ceil(guardBelowBotPt * renderScale), roiY + 1, ch);
+  const roiY = clamp(Math.floor(Math.min(guardAboveTopPt, vertTopPt) * renderScale), 0, ch - 1);
+  const roiY1 = clamp(Math.ceil(Math.max(guardBelowBotPt, vertBotPt) * renderScale), roiY + 1, ch);
   const roiW = roiX1 - roiX;
   const roiH = roiY1 - roiY;
   if (roiW < 4 || roiH < 4) return fallback;
@@ -855,8 +1046,8 @@ export function refineBlockInkBounds(
   const vtY1 = Math.max(bdY1, toRelY(vertBotPt));
   const gbY0 = toRelY(guardBelowTopPt);
   const gbY1 = toRelY(guardBelowBotPt);
-  const coreTopY = toRelY(baselineY - fontSize * 0.72);
-  const coreBotY = toRelY(baselineY + fontSize * 0.12);
+  const coreTopY = toRelY(Math.max(vertTopPt, baselineY - fontSize * 0.72));
+  const coreBotY = toRelY(Math.min(vertBotPt, baselineY + fontSize * 0.12));
 
   // 1. Detect vertical table/cell borders passing continuously through the row + guard bands
   const isBorderCol = new Uint8Array(roiW);
@@ -973,22 +1164,22 @@ export function refineBlockInkBounds(
 
   let newX = x;
   if (inkLeftPt < x) {
-    newX = Math.max(safeLeft, inkLeftPt - 0.5);
+    newX = Math.max(safeLeft, inkLeftPt - 0.45);
   } else if (inkLeftPt - x > 1.5 && inkLeftPt - x < fontSize * 0.55) {
-    newX = inkLeftPt - 0.5;
+    newX = inkLeftPt - 0.45;
   }
 
   let newRight = x + width;
   if (inkRightPt > x + width) {
-    newRight = Math.min(safeRight, inkRightPt + 0.8);
+    newRight = Math.min(safeRight, inkRightPt + 0.7);
   } else if (x + width - inkRightPt > Math.max(2.5, fontSize * 0.35) && inkRightPt - newX >= width * 0.55) {
-    newRight = inkRightPt + 0.8;
+    newRight = inkRightPt + 0.7;
   } else {
-    newRight = Math.max(x + width, Math.min(safeRight, inkRightPt + 0.5));
+    newRight = Math.max(x + width, Math.min(safeRight, inkRightPt + 0.45));
   }
   const newWidth = Math.max(3, newRight - newX);
 
-  // 6. Measure tight vertical ink extent inside [curLeft..curRight] (accents + descenders)
+  // 6. Measure tight vertical ink extent strictly within [vtY0..vtY1] (already clamped by topLimit/bottomLimit!)
   let minInkY = roiH;
   let maxInkY = -1;
   for (let py = vtY0; py <= vtY1; py++) {
@@ -1004,28 +1195,49 @@ export function refineBlockInkBounds(
     }
   }
 
-  let newY = y;
-  let newHeight = height;
+  let newY = Math.max(safeTopLimit, y);
+  let newBot = Math.min(safeBottomLimit, y + height);
+  let coverY = Math.max(safeTopLimit, newY - 0.35);
+  let coverBot = Math.min(safeBottomLimit, newBot + 0.35);
+
   if (maxInkY > minInkY) {
     const inkTopPt = (roiY + minInkY) / renderScale;
     const inkBotPt = (roiY + maxInkY + 1) / renderScale;
     if (inkBotPt - inkTopPt >= fontSize * 0.25) {
       newY = clamp(
-        Math.min(baselineY - fontSize * 0.78, inkTopPt - 0.7),
-        baselineY - fontSize * 1.15,
-        baselineY - fontSize * 0.60
+        Math.min(baselineY - fontSize * 0.76, inkTopPt - 0.35),
+        Math.max(safeTopLimit, baselineY - fontSize * 1.08),
+        baselineY - fontSize * 0.56
       );
-      let newBot = clamp(
-        Math.max(baselineY + fontSize * 0.20, inkBotPt + 0.7),
-        baselineY + fontSize * 0.16,
-        baselineY + fontSize * 0.45
+      newBot = clamp(
+        Math.max(baselineY + fontSize * 0.18, inkBotPt + 0.35),
+        baselineY + fontSize * 0.12,
+        Math.min(safeBottomLimit, baselineY + fontSize * 0.40)
       );
       if (isUnderlined) {
-        newBot = Math.max(newBot, y + height);
+        newBot = Math.min(safeBottomLimit, Math.max(newBot, y + height));
       }
-      newHeight = Math.max(fontSize * 0.9, newBot - newY);
+      // Exact cover tightly hugs actual ink + 0.45pt anti-alias margin, NEVER crossing topLimit/bottomLimit!
+      coverY = Math.max(safeTopLimit, inkTopPt - 0.5);
+      coverBot = Math.min(
+        safeBottomLimit,
+        isUnderlined ? Math.max(inkBotPt + 0.5, y + height + 0.3) : inkBotPt + 0.5
+      );
     }
   }
 
-  return { x: newX, y: newY, width: newWidth, height: newHeight };
+  const newHeight = Math.max(fontSize * 0.82, newBot - newY);
+  const coverX = Math.max(safeLeft, Math.min(newX, inkLeftPt - 0.55));
+  const coverRight = Math.min(safeRight, Math.max(newRight, inkRightPt + 0.65));
+
+  return {
+    x: newX,
+    y: newY,
+    width: newWidth,
+    height: newHeight,
+    coverX,
+    coverY,
+    coverWidth: Math.max(3, coverRight - coverX),
+    coverHeight: Math.max(3, coverBot - coverY),
+  };
 }

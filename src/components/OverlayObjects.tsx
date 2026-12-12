@@ -315,9 +315,11 @@ const OverlayItemView: React.FC<OverlayItemViewProps> = React.memo(
                       );
                     }
                     const linesCount = val.split('\n').length;
+                    const scrollH = e.target.scrollHeight / scale + 6;
                     const minH = Math.max(
                       item.height,
-                      linesCount * item.fontSize * 1.24 + 8
+                      linesCount * item.fontSize * 1.24 + 8,
+                      scrollH
                     );
                     updateOverlay(pageIndex, item.id, {
                       text: val,

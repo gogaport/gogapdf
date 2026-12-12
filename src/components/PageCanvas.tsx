@@ -103,21 +103,6 @@ export const PageCanvas: React.FC<PageCanvasProps> = ({
         await renderTask.promise;
         if (cancelled) return;
         setRendered(true);
-
-        // Extract digital text + register clean offscreen sample canvas once per page
-        if (!extractedRef.current) {
-          extractedRef.current = true;
-          const sampleScale = 2.5;
-          const sampleCanvas = await renderPageToOffscreenCanvas(page, sampleScale);
-          if (cancelled) return;
-          registerPageCanvas(pageIndex, sampleCanvas, sampleScale);
-
-          const { blocks: found, isLikelyScan: scan } =
-            await extractTextBlocksFromPage(page, pageIndex, sampleCanvas, sampleScale);
-          if (!cancelled) {
-            setPageTextBlocks(pageIndex, found, scan);
-          }
-        }
       } catch (err) {
         // Ignore expected PDF.js render cancellation when zooming rapidly
         if (
@@ -142,7 +127,41 @@ export const PageCanvas: React.FC<PageCanvasProps> = ({
         }
       }
     };
-  }, [pdfDoc, pageIndex, zoom, setPageTextBlocks]);
+  }, [pdfDoc, pageIndex, zoom]);
+
+  // Extract digital text + register clean offscreen sample canvas once per (pdfDoc, pageIndex).
+  // Kept independent of `zoom` so zooming can never cancel or skip text extraction!
+  useEffect(() => {
+    let cancelled = false;
+    extractedRef.current = false;
+
+    (async () => {
+      try {
+        const page = await pdfDoc.getPage(pageIndex + 1);
+        if (cancelled) return;
+
+        const sampleScale = 2.5;
+        const sampleCanvas = await renderPageToOffscreenCanvas(page, sampleScale);
+        if (cancelled) return;
+        registerPageCanvas(pageIndex, sampleCanvas, sampleScale);
+
+        const { blocks: found, isLikelyScan: scan } =
+          await extractTextBlocksFromPage(page, pageIndex, sampleCanvas, sampleScale);
+        if (!cancelled) {
+          extractedRef.current = true;
+          setPageTextBlocks(pageIndex, found, scan);
+        }
+      } catch (err) {
+        if (!cancelled) {
+          console.error('Text extraction error:', err);
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [pdfDoc, pageIndex, setPageTextBlocks]);
 
   const toPageCoords = (e: React.MouseEvent | React.PointerEvent) => {
     const rect = e.currentTarget.getBoundingClientRect();
@@ -160,6 +179,13 @@ export const PageCanvas: React.FC<PageCanvasProps> = ({
       e.stopPropagation();
       const pt = toPageCoords(e);
       const id = `txt-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+
+      // Inherit the page's most common body font/color/size so new text matches the document seamlessly
+      const bodyCandidate = blocks.find((b) => !b.isDeleted && b.origText.length >= 6);
+      const defaultFs = bodyCandidate
+        ? Math.max(8, Math.min(24, Math.round(bodyCandidate.origFontSize)))
+        : 13;
+
       addOverlay({
         id,
         kind: 'text',
@@ -167,14 +193,17 @@ export const PageCanvas: React.FC<PageCanvasProps> = ({
         x: Math.max(4, Math.min(width - 140, pt.x)),
         y: Math.max(4, Math.min(height - 30, pt.y - 8)),
         width: 170,
-        height: 30,
+        height: Math.max(28, defaultFs * 2.2),
         text: '',
-        fontSize: 13,
-        fontFamily: 'arial',
-        bold: false,
+        fontSize: defaultFs,
+        fontFamily: bodyCandidate?.origFontFamily ?? 'arial',
+        docFontId: bodyCandidate?.origDocFontId,
+        fontWeight: bodyCandidate?.origFontWeight ?? 400,
+        webFontSlug: bodyCandidate?.origWebFontSlug ?? null,
+        bold: bodyCandidate?.origBold ?? false,
         italic: false,
         underline: false,
-        color: '#111827',
+        color: bodyCandidate?.origColor ?? '#111827',
         bgColor: null,
       });
       setTool('select');

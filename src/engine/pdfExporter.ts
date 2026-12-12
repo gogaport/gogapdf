@@ -2,9 +2,14 @@ import {
   PDFDocument,
   PDFFont,
   PDFPage,
+  TextRenderingMode,
   degrees,
   rgb,
   setCharacterSpacing,
+  setCharacterSqueeze,
+  setLineWidth,
+  setStrokingRgbColor,
+  setTextRenderingMode,
 } from 'pdf-lib';
 import fontkit from '@pdf-lib/fontkit';
 import type { FontFamily, OverlayItem, TextBlock } from '../types/editor';
@@ -145,15 +150,31 @@ function sanitizePdfText(text: string): string {
     .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f\u00ad\u200b-\u200d\ufeff]/g, '');
 }
 
+function measureEffectiveLineWidth(
+  text: string,
+  fontChain: LoadedFontEntry[],
+  fontSize: number,
+  letterSpacing: number,
+  horizScale: number
+): number {
+  const baseW = measureWidthInChain(text, fontChain, fontSize);
+  const chars = Array.from(text).length;
+  const tracking =
+    Math.abs(letterSpacing) >= 0.05 && chars > 1 ? (chars - 1) * letterSpacing : 0;
+  return (baseW + tracking) * horizScale;
+}
+
 /**
  * Word-wrap a paragraph to match CSS `white-space: pre-wrap; word-break: break-word`
- * for FreeText overlay boxes so screen preview and exported PDF match 1:1.
+ * for multi-line paragraphs and FreeText overlay boxes so screen preview and exported PDF match 1:1.
  */
 function wrapTextLines(
   text: string,
   fontChain: LoadedFontEntry[],
   fontSize: number,
-  maxWidth?: number
+  maxWidth?: number,
+  letterSpacing = 0,
+  horizScale = 1
 ): string[] {
   const rawParagraphs = sanitizePdfText(text).split('\n');
   if (!maxWidth || maxWidth <= 10) return rawParagraphs;
@@ -169,7 +190,10 @@ function wrapTextLines(
 
     for (const token of words) {
       const candidate = current + token;
-      if (measureWidthInChain(candidate, fontChain, fontSize) <= maxWidth) {
+      if (
+        measureEffectiveLineWidth(candidate, fontChain, fontSize, letterSpacing, horizScale) <=
+        maxWidth
+      ) {
         current = candidate;
       } else {
         if (current.trim().length > 0) {
@@ -181,7 +205,13 @@ function wrapTextLines(
           for (const ch of token) {
             if (
               chunk &&
-              measureWidthInChain(chunk + ch, fontChain, fontSize) > maxWidth
+              measureEffectiveLineWidth(
+                chunk + ch,
+                fontChain,
+                fontSize,
+                letterSpacing,
+                horizScale
+              ) > maxWidth
             ) {
               result.push(chunk);
               chunk = ch;
@@ -216,8 +246,10 @@ function drawLineWithFontChain(
   color: ReturnType<typeof rgb>,
   rotAngle: ReturnType<typeof degrees>,
   letterSpacing: number,
+  horizScale: number,
   ux: number,
-  uy: number
+  uy: number,
+  syntheticBold = false
 ) {
   const primary = fontChain[0];
 
@@ -260,7 +292,17 @@ function drawLineWithFontChain(
 
   let curX = vx;
   let curY = baselineY;
+  let strokeActive = syntheticBold;
   for (const seg of segments) {
+    if (syntheticBold) {
+      const wantStroke = seg.entry === primary;
+      if (wantStroke !== strokeActive) {
+        page.pushOperators(
+          setTextRenderingMode(wantStroke ? TextRenderingMode.FillAndOutline : TextRenderingMode.Fill)
+        );
+        strokeActive = wantStroke;
+      }
+    }
     const pt = viewportPointToPdf(cropBox, pageRotation, curX, curY);
     page.drawText(seg.text, {
       x: pt.x,
@@ -271,15 +313,19 @@ function drawLineWithFontChain(
       rotate: rotAngle,
     });
     const segW = seg.entry.font.widthOfTextAtSize(seg.text, fontSize);
-    const advance = segW + Array.from(seg.text).length * letterSpacing;
+    const advance = (segW + Array.from(seg.text).length * letterSpacing) * horizScale;
     curX += advance * ux;
     curY += advance * uy;
+  }
+  if (syntheticBold && !strokeActive) {
+    page.pushOperators(setTextRenderingMode(TextRenderingMode.FillAndOutline));
   }
 }
 
 /**
  * Draw multi-line text at exact unscaled viewport coordinates (vx, firstBaselineY)
- * respecting CropBox, page rotation, text rotation, word-wrapping, font fallback chain,
+ * respecting CropBox, page rotation, text rotation, word-wrapping, exact lineHeightRatio,
+ * textAlign, horizontal scaling (Tz), synthetic bold (Tr=2), font fallback chain,
  * letterSpacing, and optional vector underline.
  */
 function drawMultilineText(
@@ -297,25 +343,69 @@ function drawMultilineText(
   textRotation = 0,
   underline = false,
   underlineOffset?: number,
-  underlineThickness?: number
+  underlineThickness?: number,
+  lineHeightRatio = 1.24,
+  textAlign: 'left' | 'center' | 'right' = 'left',
+  horizScale = 1,
+  syntheticBold = false
 ) {
-  const lines = wrapTextLines(text, fontChain, fontSize, maxWidth);
-  const lineHeight = fontSize * 1.24;
+  const safeHorizScale =
+    Math.abs(horizScale - 1) > 0.02 && horizScale > 0.4 && horizScale < 2.5
+      ? horizScale
+      : 1;
+  const lines = wrapTextLines(
+    text,
+    fontChain,
+    fontSize,
+    maxWidth,
+    letterSpacing,
+    safeHorizScale
+  );
+  const lineHeight = fontSize * (lineHeightRatio > 0.7 ? lineHeightRatio : 1.24);
   const color = toPdfColor(colorHex);
   const { ux, uy, dx, dy } = getRotationVectors(textRotation);
   const pdfAngle = (((pageRotation - textRotation) % 360) + 360) % 360;
   const rotAngle = degrees(pdfAngle);
   const useTracking = Math.abs(letterSpacing) >= 0.05;
+  const useHorizScale = safeHorizScale !== 1;
 
   if (useTracking) {
     page.pushOperators(setCharacterSpacing(letterSpacing));
+  }
+  if (useHorizScale) {
+    page.pushOperators(setCharacterSqueeze(Math.round(safeHorizScale * 1000) / 10));
+  }
+  if (syntheticBold) {
+    const { r, g, b } = hexToRgb(colorHex);
+    page.pushOperators(
+      setTextRenderingMode(TextRenderingMode.FillAndOutline),
+      setLineWidth(Math.max(0.2, fontSize * 0.028)),
+      setStrokingRgbColor(r / 255, g / 255, b / 255)
+    );
   }
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
     if (!line) continue;
-    const lineBaseX = vx + i * lineHeight * dx;
-    const lineBaseY = firstBaselineY + i * lineHeight * dy;
+
+    let alignOffset = 0;
+    if (maxWidth && textAlign !== 'left') {
+      const lineW = measureEffectiveLineWidth(
+        line.replace(/\s+$/, ''),
+        fontChain,
+        fontSize,
+        useTracking ? letterSpacing : 0,
+        safeHorizScale
+      );
+      if (textAlign === 'center') {
+        alignOffset = Math.max(0, (maxWidth - lineW) / 2);
+      } else if (textAlign === 'right') {
+        alignOffset = Math.max(0, maxWidth - lineW);
+      }
+    }
+
+    const lineBaseX = vx + alignOffset * ux + i * lineHeight * dx;
+    const lineBaseY = firstBaselineY + alignOffset * uy + i * lineHeight * dy;
 
     drawLineWithFontChain(
       page,
@@ -329,16 +419,21 @@ function drawMultilineText(
       color,
       rotAngle,
       useTracking ? letterSpacing : 0,
+      safeHorizScale,
       ux,
-      uy
+      uy,
+      syntheticBold
     );
 
     if (underline && line.trim().length > 0) {
       const trimmedEnd = line.replace(/\s+$/, '');
-      const charCount = Array.from(trimmedEnd).length;
-      const lineW =
-        measureWidthInChain(trimmedEnd, fontChain, fontSize) +
-        (useTracking ? Math.max(0, charCount - 1) * letterSpacing : 0);
+      const lineW = measureEffectiveLineWidth(
+        trimmedEnd,
+        fontChain,
+        fontSize,
+        useTracking ? letterSpacing : 0,
+        safeHorizScale
+      );
       if (lineW > 0.5) {
         const ulOffset = underlineOffset ?? fontSize * 0.13;
         const ulThick = underlineThickness ?? Math.max(0.55, fontSize * 0.072);
@@ -357,6 +452,12 @@ function drawMultilineText(
     }
   }
 
+  if (syntheticBold) {
+    page.pushOperators(setTextRenderingMode(TextRenderingMode.Fill));
+  }
+  if (useHorizScale) {
+    page.pushOperators(setCharacterSqueeze(100));
+  }
   if (useTracking) {
     page.pushOperators(setCharacterSpacing(0));
   }
@@ -465,8 +566,11 @@ export async function exportEditedPdf({
       embeddedDocFonts.set(docFont.id, null);
       return null;
     }
+    // `@pdf-lib/fontkit`'s CFFSubset.encode can throw on PDF.js-compiled CFF `OTTO` fonts when
+    // `subset: true`; since embedded PDF fonts are already tiny subsets, embed CFF with `subset: false`!
+    const embedSubset = docFont.isTrueType;
     try {
-      const font = await pdfDoc.embedFont(docFont.sfntBytes, { subset: true });
+      const font = await pdfDoc.embedFont(docFont.sfntBytes, { subset: embedSubset });
       const fkSet = new Set(font.getCharacterSet());
       // Intersect with our clean rebuilt Unicode charset so no stray/unmapped glyph is picked
       const safeCharset = new Set<number>();
@@ -481,6 +585,24 @@ export async function exportEditedPdf({
       embeddedDocFonts.set(docFont.id, entry);
       return entry;
     } catch {
+      if (embedSubset) {
+        // Retry once with `subset: false` in case TrueType subsetter choked on an unusual table
+        try {
+          const font = await pdfDoc.embedFont(docFont.sfntBytes, { subset: false });
+          const fkSet = new Set(font.getCharacterSet());
+          const safeCharset = new Set<number>();
+          for (const cp of docFont.charset) {
+            if (fkSet.has(cp)) safeCharset.add(cp);
+          }
+          if (safeCharset.size > 0) {
+            const entry: LoadedFontEntry = { font, charset: safeCharset };
+            embeddedDocFonts.set(docFont.id, entry);
+            return entry;
+          }
+        } catch {
+          // fall through to null
+        }
+      }
       embeddedDocFonts.set(docFont.id, null);
       return null;
     }
@@ -622,110 +744,164 @@ export async function exportEditedPdf({
     const blocks = textBlocks[pageIndex] ?? [];
     const pageOverlays = overlays[pageIndex] ?? [];
 
-    // 1. Apply modified or deleted existing text blocks (cover original + draw replacement)
+    // 1A. Pass 1: Draw ALL cover patches for modified/deleted blocks first
+    // so adjacent modified blocks can NEVER paint over each other's replacement text!
     for (const block of blocks) {
       if (!block.isModified && !block.isDeleted) continue;
+      if (block.coverMode === 'transparent') continue;
 
       const blockRot = block.rotation || 0;
       const { ux, uy, dx, dy } = getRotationVectors(blockRot);
       const blockPdfAngle = degrees((((rotation - blockRot) % 360) + 360) % 360);
 
-      const padX = 1.5;
-      const padTop = 1.0;
-      const padBottom = 0.8;
+      const padX = 1.0;
+      const padTop = 0.4;
+      const padBottom = 0.4;
       const covW = block.origWidth + padX * 2;
       const covH = block.origHeight + padTop + padBottom;
+      const covOriginX = block.origX - padX * ux - padTop * dx;
+      const covOriginY = block.origY - padX * uy - padTop * dy;
+      const covBLX = covOriginX + covH * dx;
+      const covBLY = covOriginY + covH * dy;
+      const covPt = viewportPointToPdf(cropBox, rotation, covBLX, covBLY);
+      const fillHex =
+        block.coverMode === 'custom'
+          ? block.coverColor
+          : block.origBgColor || '#ffffff';
 
-      if (block.coverMode !== 'transparent') {
-        const covOriginX = block.origX - padX * ux - padTop * dx;
-        const covOriginY = block.origY - padX * uy - padTop * dy;
-        const covBLX = covOriginX + covH * dx;
-        const covBLY = covOriginY + covH * dy;
-        const covPt = viewportPointToPdf(cropBox, rotation, covBLX, covBLY);
-
-        if (block.coverMode === 'inpaint' && block.inpaintDataUrl) {
-          try {
-            const patchBytes = await dataUrlToBytes(block.inpaintDataUrl);
-            const patchImg = await pdfDoc.embedPng(patchBytes);
-            const aabb = getRotatedBoxAabb(
-              block.origX,
-              block.origY,
-              block.origWidth,
-              block.origHeight,
-              blockRot
-            );
-            const ix = Math.max(0, aabb.x - padX);
-            const iy = Math.max(0, aabb.y - padTop);
-            const iw = aabb.width + padX * 2;
-            const ih = aabb.height + padTop + padBottom;
-            const inpaintPt = viewportPointToPdf(cropBox, rotation, ix, iy + ih);
-            page.drawImage(patchImg, {
-              x: inpaintPt.x,
-              y: inpaintPt.y,
-              width: iw,
-              height: ih,
-              rotate: rotAngle,
-            });
-          } catch {
-            page.drawRectangle({
-              x: covPt.x,
-              y: covPt.y,
-              width: covW,
-              height: covH,
-              color: toPdfColor(block.coverColor || block.origBgColor),
-              rotate: blockPdfAngle,
-            });
-          }
-        } else {
-          const fillHex =
-            block.coverMode === 'custom'
-              ? block.coverColor
-              : block.origBgColor || '#ffffff';
-          page.drawRectangle({
-            x: covPt.x,
-            y: covPt.y,
-            width: covW,
-            height: covH,
-            color: toPdfColor(fillHex),
-            rotate: blockPdfAngle,
+      if (block.coverMode === 'inpaint' && block.inpaintDataUrl) {
+        try {
+          const patchBytes = await dataUrlToBytes(block.inpaintDataUrl);
+          const patchImg = await pdfDoc.embedPng(patchBytes);
+          const aabb = getRotatedBoxAabb(
+            block.origX,
+            block.origY,
+            block.origWidth,
+            block.origHeight,
+            blockRot
+          );
+          const ix = Math.max(0, aabb.x - padX);
+          const iy = Math.max(0, aabb.y - padTop);
+          const iw = aabb.width + padX * 2;
+          const ih = aabb.height + padTop + padBottom;
+          const inpaintPt = viewportPointToPdf(cropBox, rotation, ix, iy + ih);
+          page.drawImage(patchImg, {
+            x: inpaintPt.x,
+            y: inpaintPt.y,
+            width: iw,
+            height: ih,
+            rotate: rotAngle,
           });
+          continue;
+        } catch {
+          // fall through to solid rect
         }
       }
 
-      if (!block.isDeleted && block.text.length > 0) {
-        const fontChain = await buildFontChain({
-          text: block.text,
-          docFontId: block.docFontId,
-          webFontSlug: block.webFontSlug,
-          fontFamily: block.fontFamily,
-          fontWeight: block.fontWeight || (block.bold ? 700 : 400),
-          bold: block.bold,
-          italic: block.italic,
+      if (blockRot === 0 && block.origCoverRects && block.origCoverRects.length > 0) {
+        const fillColor = toPdfColor(fillHex);
+        for (const rect of block.origCoverRects) {
+          const rPt = viewportPointToPdf(cropBox, rotation, rect.x, rect.y + rect.height);
+          page.drawRectangle({
+            x: rPt.x,
+            y: rPt.y,
+            width: rect.width,
+            height: rect.height,
+            color: fillColor,
+            rotate: rotAngle,
+          });
+        }
+      } else {
+        page.drawRectangle({
+          x: covPt.x,
+          y: covPt.y,
+          width: covW,
+          height: covH,
+          color: toPdfColor(fillHex),
+          rotate: blockPdfAngle,
         });
-        const moveX = block.x - block.origX;
-        const moveY = block.y - block.origY;
-        const sizeDelta = (block.fontSize - block.origFontSize) * 0.82;
-        const baseX = (block.origBaselineX ?? block.origX) + moveX + sizeDelta * dx;
-        const baseY = block.origBaselineY + moveY + sizeDelta * dy;
-
-        drawMultilineText(
-          page,
-          cropBox,
-          rotation,
-          block.text,
-          baseX,
-          baseY,
-          block.fontSize,
-          fontChain,
-          block.color,
-          block.letterSpacing,
-          undefined,
-          blockRot,
-          Boolean(block.underline),
-          block.underlineOffset,
-          block.underlineThickness
-        );
       }
+    }
+
+    // 1B. Pass 2: Draw ALL replacement texts cleanly on top of covers
+    for (const block of blocks) {
+      if (!block.isModified || block.isDeleted || block.text.length === 0) continue;
+
+      const blockRot = block.rotation || 0;
+      const { dx, dy } = getRotationVectors(blockRot);
+      const docFont = getDocumentFont(block.docFontId);
+
+      const fontChain = await buildFontChain({
+        text: block.text,
+        docFontId: block.docFontId,
+        webFontSlug: block.webFontSlug,
+        fontFamily: block.fontFamily,
+        fontWeight: block.fontWeight || (block.bold ? 700 : 400),
+        bold: block.bold,
+        italic: block.italic,
+      });
+
+      const moveX = block.x - block.origX;
+      const moveY = block.y - block.origY;
+      const sizeDelta = (block.fontSize - block.origFontSize) * 0.82;
+      const baseX = (block.origBaselineX ?? block.origX) + moveX + sizeDelta * dx;
+      const baseY = block.origBaselineY + moveY + sizeDelta * dy;
+
+      let wrapWidth: number | undefined;
+      if (block.isParagraph) {
+        const baseParaW = Math.max(block.width, block.origWidth) + block.fontSize * 0.45;
+        if (block.text.includes('\n')) {
+          // If the user/extractor kept explicit newlines, measure the widest explicit line so
+          // a slightly wider edited line doesn't unexpectedly wrap in pdf-lib differently from screen
+          let maxLineW = baseParaW;
+          const availW = Math.max(baseParaW, cropBox.width - baseX - 6);
+          for (const rawL of sanitizePdfText(block.text).split('\n')) {
+            const w = measureEffectiveLineWidth(
+              rawL,
+              fontChain,
+              block.fontSize,
+              block.letterSpacing,
+              block.horizScale ?? 1
+            );
+            if (w > maxLineW && w <= availW) {
+              maxLineW = w + 2;
+            }
+          }
+          wrapWidth = maxLineW;
+        } else {
+          wrapWidth = baseParaW;
+        }
+      }
+      const useSyntheticBold = Boolean(
+        block.isSyntheticBold &&
+          block.bold &&
+          docFont?.hasEmbeddedData &&
+          docFont.weight < 600 &&
+          fontChain[0] &&
+          embeddedDocFonts.get(docFont.id) === fontChain[0]
+      );
+
+      drawMultilineText(
+        page,
+        cropBox,
+        rotation,
+        block.text,
+        baseX,
+        baseY,
+        block.fontSize,
+        fontChain,
+        block.color,
+        block.letterSpacing,
+        wrapWidth,
+        blockRot,
+        Boolean(block.underline),
+        block.underlineOffset,
+        block.underlineThickness,
+        block.lineHeightRatio || 1.24,
+        block.isParagraph ? (block.textAlign ?? 'left') : 'left',
+        block.horizScale ?? 1,
+        useSyntheticBold
+      );
     }
 
     // 2. Apply user overlays in z-order (whiteout, images/signatures, new free text)
@@ -791,7 +967,7 @@ export async function exportEditedPdf({
             bold: item.bold,
             italic: item.italic,
           });
-          const baselineY = item.y + item.fontSize * 0.92;
+          const baselineY = item.y + 2 + item.fontSize * 0.96;
           drawMultilineText(
             page,
             cropBox,

@@ -1,5 +1,6 @@
 import React, { useRef } from 'react';
 import {
+  Camera,
   Download,
   Eraser,
   Eye,
@@ -25,6 +26,7 @@ interface TopBarProps {
   onCloseFile: () => void;
   onInsertImage: (file: File) => void;
   onRunOcrActivePage: () => void;
+  onOpenPhotoToPdf: () => void;
   onExport: () => void;
   onFitWidth: () => void;
 }
@@ -33,6 +35,7 @@ export const TopBar: React.FC<TopBarProps> = ({
   onCloseFile,
   onInsertImage,
   onRunOcrActivePage,
+  onOpenPhotoToPdf,
   onExport,
   onFitWidth,
 }) => {
@@ -182,6 +185,16 @@ export const TopBar: React.FC<TopBarProps> = ({
               ? `${Math.round(ocrState.progress * 100)}%`
               : 'OCR'}
           </span>
+        </button>
+
+        <button
+          type="button"
+          onClick={onOpenPhotoToPdf}
+          title={t.photoToPdfTitle}
+          className="inline-flex items-center gap-1.5 px-2 py-1 rounded-[5px] text-xs font-medium text-zinc-700 dark:text-[#a1a1aa] hover:bg-zinc-200/70 dark:hover:bg-[#18181c] dark:hover:text-white transition-colors cursor-pointer"
+        >
+          <Camera className="w-3.5 h-3.5" />
+          <span className="hidden 2xl:inline">{t.photoToPdfBtn}</span>
         </button>
 
         <button
