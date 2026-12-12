@@ -612,10 +612,10 @@ export function enhanceDocumentImage(
     return { cleanColorCanvas: warpedCanvas, ocrCanvas: warpedCanvas };
   }
 
-  // 1. Estimate smooth local paper illumination on a 1/16 downscaled grid using max-filter (morphological dilation)
-  // so dark ink text never pulls down the estimated paper brightness!
-  const bw = Math.max(24, Math.round(w / 16));
-  const bh = Math.max(24, Math.round(h / 16));
+  // 1. Estimate smooth local paper illumination on a 1/14 downscaled grid using max-filter (morphological dilation)
+  // so dark ink text & QR modules never pull down paper brightness while paper shadows & folds smooth out cleanly!
+  const bw = Math.max(28, Math.round(w / 14));
+  const bh = Math.max(28, Math.round(h / 14));
   const bgSmall = document.createElement('canvas');
   bgSmall.width = bw;
   bgSmall.height = bh;
@@ -624,7 +624,7 @@ export function enhanceDocumentImage(
   const smallImg = bgSmallCtx.getImageData(0, 0, bw, bh);
   const sd = smallImg.data;
 
-  // 3x3 max filter x2 passes -> removes text strokes, preserves local shadow gradients
+  // 3x3 max filter x2 passes -> removes text strokes & QR modules while preserving local shadow gradients
   const dilatePass = (input: Uint8ClampedArray): Uint8ClampedArray => {
     const out = new Uint8ClampedArray(input.length);
     for (let y = 0; y < bh; y++) {
@@ -650,7 +650,7 @@ export function enhanceDocumentImage(
     return out;
   };
 
-  // Smooth box blur pass so illumination transitions seamlessly
+  // Smooth 5x5 box blur pass so illumination transitions seamlessly without blotching along creases
   const blurPass = (input: Uint8ClampedArray): Uint8ClampedArray => {
     const out = new Uint8ClampedArray(input.length);
     for (let y = 0; y < bh; y++) {
@@ -716,23 +716,22 @@ export function enhanceDocumentImage(
     const bgG = Math.max(40, bgPixels[i + 1]);
     const bgB = Math.max(40, bgPixels[i + 2]);
 
-    // Illumination-normalized RGB (white paper -> ~255, shadows removed, ink colors preserved)
+    // Illumination-normalized RGB (white paper -> ~255, shadows & fold gradients removed, colors preserved)
     let nr = (srcPixels[i] / bgR) * 255;
     let ng = (srcPixels[i + 1] / bgG) * 255;
     let nb = (srcPixels[i + 2] / bgB) * 255;
 
-    // Gentle paper-white snap & dark-ink contrast stretch
+    // Gentle paper-white snap & dark-ink contrast stretch (preserve light-gray links & captions!)
     const minC = Math.min(nr, ng, nb);
     const maxC = Math.max(nr, ng, nb);
-    if (minC > 224 && maxC - minC < 26) {
+    if (minC > 232 && maxC - minC < 22) {
       nr = 255;
       ng = 255;
       nb = 255;
     } else {
-      // Stretch [22..236] -> [0..255] softly so text looks laser-crisp without destroying colors
-      nr = clamp(((nr - 18) / 218) * 255, 0, 255);
-      ng = clamp(((ng - 18) / 218) * 255, 0, 255);
-      nb = clamp(((nb - 18) / 218) * 255, 0, 255);
+      nr = clamp(((nr - 16) / 220) * 255, 0, 255);
+      ng = clamp(((ng - 16) / 220) * 255, 0, 255);
+      nb = clamp(((nb - 16) / 220) * 255, 0, 255);
     }
 
     cd[i] = nr;
@@ -740,9 +739,12 @@ export function enhanceDocumentImage(
     cd[i + 2] = nb;
     cd[i + 3] = 255;
 
-    // OCR canvas: crisp high-contrast grayscale (ideal for Tesseract LSTM)
+    // OCR canvas: balanced anti-aliased grayscale (sharp dark ink + readable light-gray links!)
     const gray = 0.299 * nr + 0.587 * ng + 0.114 * nb;
-    const boosted = gray > 218 ? 255 : gray < 95 ? Math.max(0, gray * 0.72) : clamp(((gray - 85) / 133) * 255, 0, 255);
+    const boosted =
+      gray >= 230
+        ? 255
+        : Math.round(Math.pow(clamp((gray - 48) / 182, 0, 1), 1.48) * 255);
     od[i] = boosted;
     od[i + 1] = boosted;
     od[i + 2] = boosted;
@@ -769,12 +771,15 @@ export function enhanceDocumentImage(
 }
 
 interface VectorRule {
+  orientation: 'h' | 'v';
   x1: number;
   y1: number;
   x2: number;
   y2: number;
   thickness: number;
   color: string;
+  /** Exact traced pixel path(s) on the warped sheet for clean curved-line erasure from ocrCanvas */
+  tracesPx: Array<Array<{ x: number; y: number }>>;
 }
 
 interface ExtractedGraphic {
@@ -783,6 +788,7 @@ interface ExtractedGraphic {
   width: number;
   height: number;
   pngBytes: Uint8Array;
+  bboxPx: { x0: number; y0: number; x1: number; y1: number };
 }
 
 interface DetectedRulesResult {
@@ -794,9 +800,12 @@ interface DetectedRulesResult {
 }
 
 /**
- * Detect continuous horizontal and vertical vector rules (table borders, dividers, signature lines)
- * BEFORE running OCR so we can erase them cleanly from the OCR canvas (preventing table borders
- * from corrupting cell text recognition!) while keeping them as crisp PDF vector lines.
+ * Detect continuous horizontal and vertical vector rules (table borders, box frames, dividers,
+ * signature lines) BEFORE running OCR using a slope-tolerant curved-line follower:
+ *  - Tracks gently bent/folded paper lines end-to-end without breaking at creases!
+ *  - Erases the EXACT curved trace on ocrCanvas so zero line fragments trigger OCR hallucinations.
+ *  - Straightens each rule to exact horizontal/vertical PDF vectors and snaps nearby H/V endpoints
+ *    into crisp 90° closed rectangles & table intersections!
  */
 function detectVectorRules(
   cleanCanvas: HTMLCanvasElement,
@@ -823,25 +832,27 @@ function detectVectorRules(
       const g = imgData[idx + 1];
       const b = imgData[idx + 2];
       // Pixel is ink/graphic if meaningfully darker or more colored than white paper
-      if (r < 215 || g < 215 || b < 215) {
+      if (r < 218 || g < 218 || b < 218) {
         rawMask[gy * gw + gx] = 1;
       }
     }
   }
 
-  const rules: VectorRule[] = [];
+  const isNeutralRuleColor = (hex: string): boolean => {
+    const { r, g, b } = hexToRgb(hex);
+    return Math.max(r, g, b) - Math.min(r, g, b) < 55;
+  };
 
-  const sampleRuleColor = (sx0: number, sy0: number, sx1: number, sy1: number): string => {
+  const sampleTraceColor = (pts: Array<{ x: number; y: number }>): string => {
     const rs: number[] = [];
     const gs: number[] = [];
     const bs: number[] = [];
-    const steps = 16;
-    for (let i = 0; i <= steps; i++) {
-      const t = i / steps;
-      const px = clamp(Math.round(sx0 + (sx1 - sx0) * t), 0, w - 1);
-      const py = clamp(Math.round(sy0 + (sy1 - sy0) * t), 0, h - 1);
+    const step = Math.max(1, Math.floor(pts.length / 20));
+    for (let i = 0; i < pts.length; i += step) {
+      const px = clamp(Math.round(pts[i].x), 0, w - 1);
+      const py = clamp(Math.round(pts[i].y), 0, h - 1);
       const idx = (py * w + px) * 4;
-      if (imgData[idx] < 220 || imgData[idx + 1] < 220 || imgData[idx + 2] < 220) {
+      if (imgData[idx] < 222 || imgData[idx + 1] < 222 || imgData[idx + 2] < 222) {
         rs.push(imgData[idx]);
         gs.push(imgData[idx + 1]);
         bs.push(imgData[idx + 2]);
@@ -855,179 +866,334 @@ function detectVectorRules(
     return rgbToHex(rs[mid], gs[mid], bs[mid]);
   };
 
-  // Helper: verify a candidate rule is a genuine neutral line (not a colored stamp arc)
-  const isNeutralRuleColor = (hex: string): boolean => {
-    const { r, g, b } = hexToRgb(hex);
-    return Math.max(r, g, b) - Math.min(r, g, b) < 55;
-  };
+  // --- 1. HORIZONTAL CURVED-LINE FOLLOWER ---
+  // Candidate horizontal rule pixel: ink pixel whose vertical ink run thickness is thin (1..5 grid cells)
+  const hCand = new Uint8Array(gw * gh);
+  const hThick = new Uint8Array(gw * gh);
+  for (let gx = borderMargin; gx < gw - borderMargin; gx++) {
+    let gy = borderMargin;
+    while (gy < gh - borderMargin) {
+      if (!rawMask[gy * gw + gx]) {
+        gy++;
+        continue;
+      }
+      const start = gy;
+      while (gy < gh - borderMargin && rawMask[gy * gw + gx]) gy++;
+      const thick = gy - start;
+      if (thick >= 1 && thick <= 5) {
+        const midY = Math.floor((start + gy - 1) / 2);
+        hCand[midY * gw + gx] = 1;
+        hThick[midY * gw + gx] = thick;
+      }
+    }
+  }
 
-  // 1. Detect continuous horizontal table lines / dividers BEFORE text masking so table borders
-  // adjacent to text survive 100% intact! Strict continuity (gap <= 1) + clean top/bottom bands
-  // guarantee text lines are NEVER falsely detected as rules.
-  const minHorizLen = Math.max(70, Math.round(gw * 0.1));
-  interface RawSeg { start: number; end: number; pos: number; thickness: number }
-  const hSegs: RawSeg[] = [];
+  const hVisited = new Uint8Array(gw * gh);
+  const minHorizSpan = Math.max(62, Math.round(gw * 0.085));
+  const rawHRules: VectorRule[] = [];
 
   for (let gy = borderMargin; gy < gh - borderMargin; gy++) {
-    let runStart = -1;
-    let gap = 0;
     for (let gx = borderMargin; gx < gw - borderMargin; gx++) {
-      if (rawMask[gy * gw + gx]) {
-        if (runStart === -1) runStart = gx;
-        gap = 0;
-      } else if (runStart !== -1) {
-        gap++;
-        if (gap > 1) {
-          const runEnd = gx - gap;
-          if (runEnd - runStart >= minHorizLen) {
-            hSegs.push({ start: runStart, end: runEnd, pos: gy, thickness: 1 });
+      if (!hCand[gy * gw + gx] || hVisited[gy * gw + gx]) continue;
+
+      const trace: Array<{ gx: number; gy: number; thick: number }> = [
+        { gx, gy, thick: hThick[gy * gw + gx] || 1 },
+      ];
+      hVisited[gy * gw + gx] = 1;
+      let curY = gy;
+      let gap = 0;
+
+      for (let nx = gx + 1; nx < gw - borderMargin; nx++) {
+        let foundY = -1;
+        const deltas = gap === 0 ? [0, -1, 1] : [0, -1, 1, -2, 2];
+        for (const dy of deltas) {
+          const ty = curY + dy;
+          if (ty >= borderMargin && ty < gh - borderMargin && hCand[ty * gw + nx]) {
+            foundY = ty;
+            break;
           }
-          runStart = -1;
+        }
+        if (foundY !== -1) {
+          curY = foundY;
           gap = 0;
+          trace.push({ gx: nx, gy: curY, thick: hThick[curY * gw + nx] || 1 });
+          for (let my = Math.max(0, curY - 2); my <= Math.min(gh - 1, curY + 2); my++) {
+            hVisited[my * gw + nx] = 1;
+          }
+        } else {
+          gap++;
+          if (gap > 3) break;
+        }
+      }
+
+      if (trace.length < minHorizSpan * 0.7) continue;
+      const startX = trace[0].gx;
+      const endX = trace[trace.length - 1].gx;
+      const span = endX - startX;
+      if (span < minHorizSpan) continue;
+
+      // Verify gentle curvature & reject text underlines / text x-height slices:
+      // a text underline has letters directly in rows [p.gy-6 .. p.gy-2] (>50% of columns have ink!),
+      // whereas a genuine divider / table border has a clean white padding gap above AND below!
+      let minY = gh;
+      let maxY = 0;
+      let aboveBandInk = 0;
+      let belowBandInk = 0;
+      for (const p of trace) {
+        if (p.gy < minY) minY = p.gy;
+        if (p.gy > maxY) maxY = p.gy;
+        let hasAbove = false;
+        for (let dy = 3; dy <= 6; dy++) {
+          const ay = p.gy - dy;
+          if (ay >= 0 && rawMask[ay * gw + p.gx]) {
+            hasAbove = true;
+            break;
+          }
+        }
+        let hasBelow = false;
+        for (let dy = 3; dy <= 6; dy++) {
+          const by = p.gy + dy;
+          if (by < gh && rawMask[by * gw + p.gx]) {
+            hasBelow = true;
+            break;
+          }
+        }
+        if (hasAbove) aboveBandInk++;
+        if (hasBelow) belowBandInk++;
+      }
+      if (maxY - minY > Math.max(18, span * 0.065)) continue;
+      if (aboveBandInk / trace.length > 0.28 || belowBandInk / trace.length > 0.28) continue;
+
+      const tracePx = trace.map((p) => ({ x: p.gx * 2, y: p.gy * 2 }));
+      const ruleColor = sampleTraceColor(tracePx);
+      if (!isNeutralRuleColor(ruleColor)) continue;
+
+      const ys = trace.map((p) => p.gy).sort((a, b) => a - b);
+      const medY = ys[Math.floor(ys.length / 2)];
+      const thicks = trace.map((p) => p.thick).sort((a, b) => a - b);
+      const medThick = thicks[Math.floor(thicks.length / 2)] || 1;
+
+      rawHRules.push({
+        orientation: 'h',
+        x1: startX * 2 * pxToPt,
+        y1: medY * 2 * pxToPt,
+        x2: endX * 2 * pxToPt,
+        y2: medY * 2 * pxToPt,
+        thickness: clamp(medThick * 2 * pxToPt, 0.55, 2.0),
+        color: ruleColor,
+        tracesPx: [tracePx],
+      });
+
+      for (const p of trace) {
+        for (let my = Math.max(0, p.gy - 3); my <= Math.min(gh - 1, p.gy + 3); my++) {
+          lineConsumed[my * gw + p.gx] = 1;
         }
       }
     }
-    if (runStart !== -1 && gw - borderMargin - 1 - runStart >= minHorizLen) {
-      hSegs.push({ start: runStart, end: gw - borderMargin - 1, pos: gy, thickness: 1 });
-    }
   }
 
-  // Merge vertically adjacent horizontal line segments into crisp vector rules
-  const mergedH: RawSeg[] = [];
-  for (const seg of hSegs) {
-    const match = mergedH.find(
+  // Merge collinear horizontal rules broken by a brief crease highlight or shadow gap
+  rawHRules.sort((a, b) => a.y1 - b.y1 || a.x1 - b.x1);
+  const mergedHRules: VectorRule[] = [];
+  for (const r of rawHRules) {
+    const match = mergedHRules.find(
       (m) =>
-        Math.abs(seg.pos - (m.pos + m.thickness - 1)) <= 2 &&
-        Math.abs(m.start - seg.start) <= 12 &&
-        Math.abs(m.end - seg.end) <= 12
+        Math.abs(m.y1 - r.y1) <= 12 &&
+        r.x1 <= m.x2 + 42 &&
+        r.x2 >= m.x1 - 42
     );
     if (match) {
-      match.start = Math.min(match.start, seg.start);
-      match.end = Math.max(match.end, seg.end);
-      match.thickness = Math.max(match.thickness, seg.pos - match.pos + 1);
+      const w1 = Math.max(1, match.x2 - match.x1);
+      const w2 = Math.max(1, r.x2 - r.x1);
+      const avgY = (match.y1 * w1 + r.y1 * w2) / (w1 + w2);
+      match.x1 = Math.min(match.x1, r.x1);
+      match.x2 = Math.max(match.x2, r.x2);
+      match.y1 = avgY;
+      match.y2 = avgY;
+      match.thickness = Math.max(match.thickness, r.thickness);
+      match.tracesPx.push(...r.tracesPx);
     } else {
-      mergedH.push({ ...seg });
+      mergedHRules.push({ ...r, tracesPx: [...r.tracesPx] });
     }
   }
-  for (const m of mergedH) {
-    if (m.thickness > 5) continue;
-    // Reject text x-height slices: a real horizontal rule has mostly white space 3 grid rows above & below
-    const span = Math.max(1, m.end - m.start + 1);
-    const aboveY = Math.max(0, m.pos - 3);
-    const belowY = Math.min(gh - 1, m.pos + m.thickness + 2);
-    let aboveInk = 0;
-    let belowInk = 0;
-    for (let gx = m.start; gx <= m.end; gx++) {
-      if (rawMask[aboveY * gw + gx]) aboveInk++;
-      if (rawMask[belowY * gw + gx]) belowInk++;
-    }
-    if (aboveInk / span > 0.35 || belowInk / span > 0.35) continue;
 
-    const midY = (m.pos + (m.thickness - 1) / 2) * 2;
-    const x1 = m.start * 2;
-    const x2 = m.end * 2;
-    const ruleColor = sampleRuleColor(x1, midY, x2, midY);
-    if (!isNeutralRuleColor(ruleColor)) continue;
-
-    rules.push({
-      x1: x1 * pxToPt,
-      y1: midY * pxToPt,
-      x2: x2 * pxToPt,
-      y2: midY * pxToPt,
-      thickness: clamp(m.thickness * 2 * pxToPt, 0.55, 2.2),
-      color: ruleColor,
-    });
-    for (let gy = Math.max(0, m.pos - 2); gy <= Math.min(gh - 1, m.pos + m.thickness + 1); gy++) {
-      for (let gx = m.start; gx <= m.end; gx++) {
-        lineConsumed[gy * gw + gx] = 1;
+  // --- 2. VERTICAL CURVED-LINE FOLLOWER ---
+  const vCand = new Uint8Array(gw * gh);
+  const vThick = new Uint8Array(gw * gh);
+  for (let gy = borderMargin; gy < gh - borderMargin; gy++) {
+    let gx = borderMargin;
+    while (gx < gw - borderMargin) {
+      if (!rawMask[gy * gw + gx]) {
+        gx++;
+        continue;
+      }
+      const start = gx;
+      while (gx < gw - borderMargin && rawMask[gy * gw + gx]) gx++;
+      const thick = gx - start;
+      if (thick >= 1 && thick <= 5) {
+        const midX = Math.floor((start + gx - 1) / 2);
+        vCand[gy * gw + midX] = 1;
+        vThick[gy * gw + midX] = thick;
       }
     }
   }
 
-  // 2. Detect continuous vertical lines (table column borders) BEFORE text masking
-  // Require >= 5.5% page height & neutral ink so curved colored stamp rings never match!
-  const minVertLen = Math.max(62, Math.round(gh * 0.055));
-  const vSegs: RawSeg[] = [];
+  const vVisited = new Uint8Array(gw * gh);
+  const minVertSpan = Math.max(52, Math.round(gh * 0.055));
+  const rawVRules: VectorRule[] = [];
+
   for (let gx = borderMargin; gx < gw - borderMargin; gx++) {
-    let runStart = -1;
-    let gap = 0;
     for (let gy = borderMargin; gy < gh - borderMargin; gy++) {
-      if (rawMask[gy * gw + gx]) {
-        if (runStart === -1) runStart = gy;
-        gap = 0;
-      } else if (runStart !== -1) {
-        gap++;
-        if (gap > 1) {
-          const runEnd = gy - gap;
-          if (runEnd - runStart >= minVertLen) {
-            vSegs.push({ start: runStart, end: runEnd, pos: gx, thickness: 1 });
+      if (!vCand[gy * gw + gx] || vVisited[gy * gw + gx]) continue;
+
+      const trace: Array<{ gx: number; gy: number; thick: number }> = [
+        { gx, gy, thick: vThick[gy * gw + gx] || 1 },
+      ];
+      vVisited[gy * gw + gx] = 1;
+      let curX = gx;
+      let gap = 0;
+
+      for (let ny = gy + 1; ny < gh - borderMargin; ny++) {
+        let foundX = -1;
+        const deltas = gap === 0 ? [0, -1, 1] : [0, -1, 1, -2, 2];
+        for (const dx of deltas) {
+          const tx = curX + dx;
+          if (tx >= borderMargin && tx < gw - borderMargin && vCand[ny * gw + tx]) {
+            foundX = tx;
+            break;
           }
-          runStart = -1;
+        }
+        if (foundX !== -1) {
+          curX = foundX;
           gap = 0;
+          trace.push({ gx: curX, gy: ny, thick: vThick[ny * gw + curX] || 1 });
+          for (let mx = Math.max(0, curX - 2); mx <= Math.min(gw - 1, curX + 2); mx++) {
+            vVisited[ny * gw + mx] = 1;
+          }
+        } else {
+          gap++;
+          if (gap > 3) break;
+        }
+      }
+
+      if (trace.length < minVertSpan * 0.7) continue;
+      const startY = trace[0].gy;
+      const endY = trace[trace.length - 1].gy;
+      const span = endY - startY;
+      if (span < minVertSpan) continue;
+
+      let minX = gw;
+      let maxX = 0;
+      let leftInk = 0;
+      let rightInk = 0;
+      for (const p of trace) {
+        if (p.gx < minX) minX = p.gx;
+        if (p.gx > maxX) maxX = p.gx;
+        const lx = Math.max(0, p.gx - 4);
+        const rx = Math.min(gw - 1, p.gx + 4);
+        if (rawMask[p.gy * gw + lx]) leftInk++;
+        if (rawMask[p.gy * gw + rx]) rightInk++;
+      }
+      if (maxX - minX > Math.max(16, span * 0.065)) continue;
+      if (leftInk / trace.length > 0.34 || rightInk / trace.length > 0.34) continue;
+
+      const tracePx = trace.map((p) => ({ x: p.gx * 2, y: p.gy * 2 }));
+      const ruleColor = sampleTraceColor(tracePx);
+      if (!isNeutralRuleColor(ruleColor)) continue;
+
+      const xs = trace.map((p) => p.gx).sort((a, b) => a - b);
+      const medX = xs[Math.floor(xs.length / 2)];
+      const thicks = trace.map((p) => p.thick).sort((a, b) => a - b);
+      const medThick = thicks[Math.floor(thicks.length / 2)] || 1;
+
+      rawVRules.push({
+        orientation: 'v',
+        x1: medX * 2 * pxToPt,
+        y1: startY * 2 * pxToPt,
+        x2: medX * 2 * pxToPt,
+        y2: endY * 2 * pxToPt,
+        thickness: clamp(medThick * 2 * pxToPt, 0.55, 2.0),
+        color: ruleColor,
+        tracesPx: [tracePx],
+      });
+
+      for (const p of trace) {
+        for (let mx = Math.max(0, p.gx - 3); mx <= Math.min(gw - 1, p.gx + 3); mx++) {
+          lineConsumed[p.gy * gw + mx] = 1;
         }
       }
     }
-    if (runStart !== -1 && gh - borderMargin - 1 - runStart >= minVertLen) {
-      vSegs.push({ start: runStart, end: gh - borderMargin - 1, pos: gx, thickness: 1 });
-    }
   }
 
-  const mergedV: RawSeg[] = [];
-  for (const seg of vSegs) {
-    const match = mergedV.find(
+  rawVRules.sort((a, b) => a.x1 - b.x1 || a.y1 - b.y1);
+  const mergedVRules: VectorRule[] = [];
+  for (const r of rawVRules) {
+    const match = mergedVRules.find(
       (m) =>
-        Math.abs(seg.pos - (m.pos + m.thickness - 1)) <= 2 &&
-        Math.abs(m.start - seg.start) <= 12 &&
-        Math.abs(m.end - seg.end) <= 12
+        Math.abs(m.x1 - r.x1) <= 10 &&
+        r.y1 <= m.y2 + 32 &&
+        r.y2 >= m.y1 - 32
     );
     if (match) {
-      match.start = Math.min(match.start, seg.start);
-      match.end = Math.max(match.end, seg.end);
-      match.thickness = Math.max(match.thickness, seg.pos - match.pos + 1);
+      const h1 = Math.max(1, match.y2 - match.y1);
+      const h2 = Math.max(1, r.y2 - r.y1);
+      const avgX = (match.x1 * h1 + r.x1 * h2) / (h1 + h2);
+      match.x1 = avgX;
+      match.x2 = avgX;
+      match.y1 = Math.min(match.y1, r.y1);
+      match.y2 = Math.max(match.y2, r.y2);
+      match.thickness = Math.max(match.thickness, r.thickness);
+      match.tracesPx.push(...r.tracesPx);
     } else {
-      mergedV.push({ ...seg });
+      mergedVRules.push({ ...r, tracesPx: [...r.tracesPx] });
     }
   }
-  for (const m of mergedV) {
-    if (m.thickness > 5) continue;
-    const span = Math.max(1, m.end - m.start + 1);
-    const leftX = Math.max(0, m.pos - 3);
-    const rightX = Math.min(gw - 1, m.pos + m.thickness + 2);
-    let leftInk = 0;
-    let rightInk = 0;
-    for (let gy = m.start; gy <= m.end; gy++) {
-      if (rawMask[gy * gw + leftX]) leftInk++;
-      if (rawMask[gy * gw + rightX]) rightInk++;
-    }
-    if (leftInk / span > 0.35 || rightInk / span > 0.35) continue;
 
-    const midX = (m.pos + (m.thickness - 1) / 2) * 2;
-    const y1 = m.start * 2;
-    const y2 = m.end * 2;
-    const ruleColor = sampleRuleColor(midX, y1, midX, y2);
-    if (!isNeutralRuleColor(ruleColor)) continue;
-
-    rules.push({
-      x1: midX * pxToPt,
-      y1: y1 * pxToPt,
-      x2: midX * pxToPt,
-      y2: y2 * pxToPt,
-      thickness: clamp(m.thickness * 2 * pxToPt, 0.55, 2.2),
-      color: ruleColor,
-    });
-    for (let gx = Math.max(0, m.pos - 2); gx <= Math.min(gw - 1, m.pos + m.thickness + 1); gx++) {
-      for (let gy = m.start; gy <= m.end; gy++) {
-        lineConsumed[gy * gw + gx] = 1;
+  // --- 3. ARCHITECTURAL 90° CORNER SNAPPING ---
+  // Snap nearby horizontal & vertical rule endpoints so boxes & tables have crisp closed 90° corners!
+  const snapDistPt = 16;
+  for (const hr of mergedHRules) {
+    for (const vr of mergedVRules) {
+      if (hr.y1 >= vr.y1 - snapDistPt && hr.y1 <= vr.y2 + snapDistPt) {
+        if (Math.abs(hr.x1 - vr.x1) <= snapDistPt) {
+          hr.x1 = vr.x1;
+          if (Math.abs(hr.y1 - vr.y1) <= snapDistPt) vr.y1 = hr.y1;
+          if (Math.abs(hr.y1 - vr.y2) <= snapDistPt) vr.y2 = hr.y1;
+        }
+        if (Math.abs(hr.x2 - vr.x1) <= snapDistPt) {
+          hr.x2 = vr.x1;
+          if (Math.abs(hr.y1 - vr.y1) <= snapDistPt) vr.y1 = hr.y1;
+          if (Math.abs(hr.y1 - vr.y2) <= snapDistPt) vr.y2 = hr.y1;
+        }
       }
     }
   }
 
-  return { rules, rawMask, lineConsumed, gw, gh };
+  // Filter out tiny stray disconnected horizontal flecks (< 60pt) that aren't part of a box/table
+  const finalHRules = mergedHRules.filter((hr) => {
+    const len = hr.x2 - hr.x1;
+    if (len >= 60) return true;
+    return mergedVRules.some(
+      (vr) =>
+        (Math.abs(hr.x1 - vr.x1) <= 2 || Math.abs(hr.x2 - vr.x1) <= 2) &&
+        hr.y1 >= vr.y1 - 2 &&
+        hr.y1 <= vr.y2 + 2
+    );
+  });
+
+  return {
+    rules: [...finalHRules, ...mergedVRules],
+    rawMask,
+    lineConsumed,
+    gw,
+    gh,
+  };
 }
 
 /**
- * Paint white over detected table borders & horizontal dividers on the OCR-only canvas
- * BEFORE running Tesseract so table lines never merge into adjacent text or corrupt cell recognition!
+ * Paint pure white along the EXACT traced curved rule paths on the OCR-only canvas
+ * BEFORE running Tesseract so folded/curved table borders & dividers never trigger
+ * OCR hallucinations (like `- HOHO OHHHEHH`) or corrupt adjacent text boxes!
  */
 function eraseRulesFromOcrCanvas(
   ocrCanvas: HTMLCanvasElement,
@@ -1039,35 +1205,475 @@ function eraseRulesFromOcrCanvas(
   if (!ctx) return;
   ctx.save();
   ctx.strokeStyle = '#ffffff';
-  ctx.lineCap = 'square';
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
   for (const rule of rules) {
-    ctx.lineWidth = Math.max(8, rule.thickness * renderScale + 6);
-    ctx.beginPath();
-    ctx.moveTo(rule.x1 * renderScale, rule.y1 * renderScale);
-    ctx.lineTo(rule.x2 * renderScale, rule.y2 * renderScale);
-    ctx.stroke();
+    ctx.lineWidth = Math.max(10, rule.thickness * renderScale + 7);
+    for (const trace of rule.tracesPx) {
+      if (trace.length < 2) continue;
+      ctx.beginPath();
+      ctx.moveTo(trace[0].x, trace[0].y);
+      // Subsample every 3rd point for smooth fast erasing along the exact curved line
+      for (let i = 3; i < trace.length; i += 3) {
+        ctx.lineTo(trace[i].x, trace[i].y);
+      }
+      const last = trace[trace.length - 1];
+      ctx.lineTo(last.x, last.y);
+      ctx.stroke();
+    }
   }
   ctx.restore();
 }
 
 /**
- * Extract non-text, non-line graphic regions (stamps, logos, signatures, QR codes)
- * from the cleaned white-paper A4 canvas while excluding all OCR text boxes and vector rules.
+ * Detect QR codes, 2D matrices, 1D barcodes, and compact enclosed logos (like circular emblems)
+ * BEFORE running Tesseract OCR! Masking them out of `ocrCanvas` prevents Tesseract from shredding
+ * QR codes into gibberish text while preserving them as razor-sharp, 100% scannable PDF graphics.
+ */
+async function detectPreOcrGraphics(
+  cleanCanvas: HTMLCanvasElement,
+  pxToPt: number,
+  detectedRules: DetectedRulesResult
+): Promise<ExtractedGraphic[]> {
+  const w = cleanCanvas.width;
+  const h = cleanCanvas.height;
+  const { rawMask, lineConsumed, gw, gh } = detectedRules;
+  if (gw < 20 || gh < 20) return [];
+
+  const noRuleMask = new Uint8Array(gw * gh);
+  for (let i = 0; i < gw * gh; i++) {
+    noRuleMask[i] = rawMask[i] && !lineConsumed[i] ? 1 : 0;
+  }
+
+  const claimed = new Uint8Array(gw * gh);
+  const candidates: Array<{
+    x0: number;
+    y0: number;
+    x1: number;
+    y1: number;
+    isQrOrBarcode: boolean;
+  }> = [];
+
+  const dilateGrid = (src: Uint8Array, radius: number): Uint8Array => {
+    const tmp = new Uint8Array(gw * gh);
+    const out = new Uint8Array(gw * gh);
+    // Separable horizontal + vertical dilation -> O(N) fast!
+    for (let y = 0; y < gh; y++) {
+      const off = y * gw;
+      let run = 0;
+      for (let x = 0; x < gw; x++) {
+        if (src[off + x]) run = radius + 1;
+        if (run > 0) {
+          tmp[off + x] = 1;
+          run--;
+        }
+      }
+      run = 0;
+      for (let x = gw - 1; x >= 0; x--) {
+        if (src[off + x]) run = radius + 1;
+        if (run > 0) {
+          tmp[off + x] = 1;
+          run--;
+        }
+      }
+    }
+    for (let x = 0; x < gw; x++) {
+      let run = 0;
+      for (let y = 0; y < gh; y++) {
+        if (tmp[y * gw + x]) run = radius + 1;
+        if (run > 0) {
+          out[y * gw + x] = 1;
+          run--;
+        }
+      }
+      run = 0;
+      for (let y = gh - 1; y >= 0; y--) {
+        if (tmp[y * gw + x]) run = radius + 1;
+        if (run > 0) {
+          out[y * gw + x] = 1;
+          run--;
+        }
+      }
+    }
+    return out;
+  };
+
+  const inspectBoxMetrics = (minX: number, minY: number, maxX: number, maxY: number) => {
+    const bw = maxX - minX + 1;
+    const bh = maxY - minY + 1;
+    let inkCount = 0;
+    let totalHTrans = 0;
+    let maxBlankRows = 0;
+    let curBlank = 0;
+    let topEdgeInk = 0;
+    let botEdgeInk = 0;
+    let leftEdgeInk = 0;
+    let rightEdgeInk = 0;
+    let centerInk = 0;
+
+    const topBand = minY + Math.max(1, Math.floor(bh * 0.2));
+    const botBand = maxY - Math.max(1, Math.floor(bh * 0.2));
+    const leftBand = minX + Math.max(1, Math.floor(bw * 0.2));
+    const rightBand = maxX - Math.max(1, Math.floor(bw * 0.2));
+    const cX0 = minX + Math.floor(bw * 0.28);
+    const cX1 = maxX - Math.floor(bw * 0.28);
+    const cY0 = minY + Math.floor(bh * 0.28);
+    const cY1 = maxY - Math.floor(bh * 0.28);
+
+    for (let y = minY; y <= maxY; y++) {
+      let rowInk = 0;
+      let prev = 0;
+      let rowTrans = 0;
+      const off = y * gw;
+      for (let x = minX; x <= maxX; x++) {
+        const v = noRuleMask[off + x];
+        if (v) {
+          rowInk++;
+          inkCount++;
+          if (y <= topBand) topEdgeInk++;
+          if (y >= botBand) botEdgeInk++;
+          if (x <= leftBand) leftEdgeInk++;
+          if (x >= rightBand) rightEdgeInk++;
+          if (x >= cX0 && x <= cX1 && y >= cY0 && y <= cY1) centerInk++;
+        }
+        if (v !== prev) {
+          rowTrans++;
+          prev = v;
+        }
+      }
+      totalHTrans += rowTrans;
+      if (rowInk === 0) {
+        curBlank++;
+        if (curBlank > maxBlankRows) maxBlankRows = curBlank;
+      } else {
+        curBlank = 0;
+      }
+    }
+
+    let totalVTrans = 0;
+    let inkCols = 0;
+    let fullBarCols = 0;
+    for (let x = minX; x <= maxX; x++) {
+      let prev = 0;
+      let colTrans = 0;
+      let colInk = 0;
+      for (let y = minY; y <= maxY; y++) {
+        const v = noRuleMask[y * gw + x];
+        if (v) colInk++;
+        if (v !== prev) {
+          colTrans++;
+          prev = v;
+        }
+      }
+      if (colInk > 0) {
+        inkCols++;
+        if (colInk >= bh * 0.72 && colTrans <= 4) fullBarCols++;
+      }
+      totalVTrans += colTrans;
+    }
+
+    return {
+      inkCount,
+      inkDensity: inkCount / Math.max(1, bw * bh),
+      avgHTrans: totalHTrans / Math.max(1, bh),
+      avgVTrans: totalVTrans / Math.max(1, bw),
+      maxBlankRows,
+      hasAll4Borders: topEdgeInk >= 4 && botEdgeInk >= 4 && leftEdgeInk >= 4 && rightEdgeInk >= 4,
+      centerInk,
+      fullHeightBarRatio: inkCols > 0 ? fullBarCols / inkCols : 0,
+    };
+  };
+
+  // --- PASS 1: QR Codes, 2D DataMatrix & 1D Barcodes (small r=3 grid = 6px dilation) ---
+  // Text line spacing is >= 10-25px, so text lines stay thin horizontal strips while QR modules
+  // and barcode bars fuse into one solid dense block!
+  const dilQr = dilateGrid(noRuleMask, 3);
+  const vis1 = new Uint8Array(gw * gh);
+  const queue = new Int32Array(gw * gh);
+
+  for (let gy = 4; gy < gh - 4; gy++) {
+    for (let gx = 4; gx < gw - 4; gx++) {
+      const start = gy * gw + gx;
+      if (!dilQr[start] || vis1[start]) continue;
+      let head = 0;
+      let tail = 0;
+      queue[tail++] = start;
+      vis1[start] = 1;
+      let minX = gx, maxX = gx, minY = gy, maxY = gy;
+
+      while (head < tail) {
+        const cur = queue[head++];
+        const x = cur % gw;
+        const y = (cur - x) / gw;
+        if (x < minX) minX = x;
+        if (x > maxX) maxX = x;
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+        if (x > 0 && dilQr[cur - 1] && !vis1[cur - 1]) {
+          vis1[cur - 1] = 1;
+          queue[tail++] = cur - 1;
+        }
+        if (x + 1 < gw && dilQr[cur + 1] && !vis1[cur + 1]) {
+          vis1[cur + 1] = 1;
+          queue[tail++] = cur + 1;
+        }
+        if (y > 0 && dilQr[cur - gw] && !vis1[cur - gw]) {
+          vis1[cur - gw] = 1;
+          queue[tail++] = cur - gw;
+        }
+        if (y + 1 < gh && dilQr[cur + gw] && !vis1[cur + gw]) {
+          vis1[cur + gw] = 1;
+          queue[tail++] = cur + gw;
+        }
+      }
+
+      // Trim dilation halo back to actual ink bounds
+      const tMinX = clamp(minX + 3, 0, gw - 1);
+      const tMaxX = clamp(maxX - 3, 0, gw - 1);
+      const tMinY = clamp(minY + 3, 0, gh - 1);
+      const tMaxY = clamp(maxY - 3, 0, gh - 1);
+      if (tMaxX <= tMinX || tMaxY <= tMinY) continue;
+
+      const bwPx = (tMaxX - tMinX + 1) * 2;
+      const bhPx = (tMaxY - tMinY + 1) * 2;
+      if (bwPx < 64 || bhPx < 44) continue;
+      if (bwPx > w * 0.78 && bhPx > h * 0.78) continue;
+
+      const aspect = bwPx / bhPx;
+      const m = inspectBoxMetrics(tMinX, tMinY, tMaxX, tMaxY);
+
+      const isQr =
+        bwPx >= 72 &&
+        bhPx >= 72 &&
+        aspect >= 0.72 &&
+        aspect <= 1.38 &&
+        m.inkDensity >= 0.22 &&
+        m.inkDensity <= 0.78 &&
+        m.avgHTrans >= 8 &&
+        m.avgVTrans >= 8 &&
+        m.maxBlankRows <= Math.max(4, (tMaxY - tMinY + 1) * 0.12);
+
+      // True 1D barcodes consist of straight full-height vertical bars (fullHeightBarRatio >= 0.70),
+      // which cleanly separates them from large heading words like "Confirmation"!
+      const isBarcode =
+        bwPx >= 110 &&
+        bhPx >= 48 &&
+        aspect >= 1.5 &&
+        aspect <= 8.5 &&
+        m.inkDensity >= 0.26 &&
+        m.inkDensity <= 0.78 &&
+        m.avgHTrans >= 18 &&
+        m.avgVTrans <= m.avgHTrans * 0.22 &&
+        m.fullHeightBarRatio >= 0.7 &&
+        m.maxBlankRows <= 2;
+
+      if (isQr || isBarcode) {
+        candidates.push({
+          x0: clamp(tMinX * 2 - 4, 0, w - 1),
+          y0: clamp(tMinY * 2 - 4, 0, h - 1),
+          x1: clamp((tMaxX + 1) * 2 + 4, 0, w),
+          y1: clamp((tMaxY + 1) * 2 + 4, 0, h),
+          isQrOrBarcode: true,
+        });
+        for (let y = Math.max(0, tMinY - 2); y <= Math.min(gh - 1, tMaxY + 2); y++) {
+          for (let x = Math.max(0, tMinX - 2); x <= Math.min(gw - 1, tMaxX + 2); x++) {
+            claimed[y * gw + x] = 1;
+          }
+        }
+      }
+    }
+  }
+
+  // --- PASS 2: Compact Enclosed Logos & Badges (e.g., circular `(vfs.)` emblem) ---
+  // Uses tiny r=1 (2px) dilation so circular emblems stay intact without grabbing adjacent text!
+  const dilLogo = dilateGrid(noRuleMask, 1);
+  const vis2 = new Uint8Array(gw * gh);
+
+  for (let gy = 4; gy < gh - 4; gy++) {
+    for (let gx = 4; gx < gw - 4; gx++) {
+      const start = gy * gw + gx;
+      if (!dilLogo[start] || vis2[start] || claimed[start]) continue;
+      let head = 0;
+      let tail = 0;
+      queue[tail++] = start;
+      vis2[start] = 1;
+      let minX = gx, maxX = gx, minY = gy, maxY = gy;
+
+      while (head < tail) {
+        const cur = queue[head++];
+        const x = cur % gw;
+        const y = (cur - x) / gw;
+        if (x < minX) minX = x;
+        if (x > maxX) maxX = x;
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+        if (x > 0 && dilLogo[cur - 1] && !vis2[cur - 1] && !claimed[cur - 1]) {
+          vis2[cur - 1] = 1;
+          queue[tail++] = cur - 1;
+        }
+        if (x + 1 < gw && dilLogo[cur + 1] && !vis2[cur + 1] && !claimed[cur + 1]) {
+          vis2[cur + 1] = 1;
+          queue[tail++] = cur + 1;
+        }
+        if (y > 0 && dilLogo[cur - gw] && !vis2[cur - gw] && !claimed[cur - gw]) {
+          vis2[cur - gw] = 1;
+          queue[tail++] = cur - gw;
+        }
+        if (y + 1 < gh && dilLogo[cur + gw] && !vis2[cur + gw] && !claimed[cur + gw]) {
+          vis2[cur + gw] = 1;
+          queue[tail++] = cur + gw;
+        }
+      }
+
+      const tMinX = clamp(minX + 1, 0, gw - 1);
+      const tMaxX = clamp(maxX - 1, 0, gw - 1);
+      const tMinY = clamp(minY + 1, 0, gh - 1);
+      const tMaxY = clamp(maxY - 1, 0, gh - 1);
+      if (tMaxX <= tMinX || tMaxY <= tMinY) continue;
+
+      const bwPx = (tMaxX - tMinX + 1) * 2;
+      const bhPx = (tMaxY - tMinY + 1) * 2;
+      // Compact enclosed emblem: 56..175px square-ish (leaves large >180px hollow stamps for editable inner text!)
+      if (bwPx < 56 || bhPx < 56 || bwPx > 175 || bhPx > 175) continue;
+      const aspect = bwPx / bhPx;
+      if (aspect < 0.72 || aspect > 1.42) continue;
+
+      const m = inspectBoxMetrics(tMinX, tMinY, tMaxX, tMaxY);
+      if (
+        m.hasAll4Borders &&
+        m.inkCount >= 70 &&
+        m.centerInk >= 8 &&
+        m.inkDensity >= 0.09 &&
+        m.maxBlankRows <= Math.max(6, (tMaxY - tMinY + 1) * 0.24)
+      ) {
+        candidates.push({
+          x0: clamp(tMinX * 2 - 4, 0, w - 1),
+          y0: clamp(tMinY * 2 - 4, 0, h - 1),
+          x1: clamp((tMaxX + 1) * 2 + 4, 0, w),
+          y1: clamp((tMaxY + 1) * 2 + 4, 0, h),
+          isQrOrBarcode: false,
+        });
+        for (let y = Math.max(0, tMinY - 2); y <= Math.min(gh - 1, tMaxY + 2); y++) {
+          for (let x = Math.max(0, tMinX - 2); x <= Math.min(gw - 1, tMaxX + 2); x++) {
+            claimed[y * gw + x] = 1;
+          }
+        }
+      }
+    }
+  }
+
+  // Render each pre-OCR graphic into a crisp transparent PNG
+  const graphics: ExtractedGraphic[] = [];
+  for (const c of candidates.slice(0, 12)) {
+    const swCrop = Math.max(4, c.x1 - c.x0);
+    const shCrop = Math.max(4, c.y1 - c.y0);
+    const cropCanvas = document.createElement('canvas');
+    cropCanvas.width = swCrop;
+    cropCanvas.height = shCrop;
+    const cropCtx = cropCanvas.getContext('2d');
+    if (!cropCtx) continue;
+    cropCtx.drawImage(cleanCanvas, c.x0, c.y0, swCrop, shCrop, 0, 0, swCrop, shCrop);
+    const cropImg = cropCtx.getImageData(0, 0, swCrop, shCrop);
+    const cd = cropImg.data;
+
+    for (let i = 0; i < cd.length; i += 4) {
+      const r = cd[i], g = cd[i + 1], b = cd[i + 2];
+      const minC = Math.min(r, g, b);
+      const maxC = Math.max(r, g, b);
+      if (c.isQrOrBarcode) {
+        // Crisp high-contrast black-on-transparent binarization so QR codes scan 100% reliably!
+        const gray = 0.299 * r + 0.587 * g + 0.114 * b;
+        if (gray > 168) {
+          cd[i] = 255;
+          cd[i + 1] = 255;
+          cd[i + 2] = 255;
+          cd[i + 3] = 0;
+        } else if (gray < 120) {
+          cd[i] = 0;
+          cd[i + 1] = 0;
+          cd[i + 2] = 0;
+          cd[i + 3] = 255;
+        } else {
+          // Smooth 1px anti-aliased edge for crisp vector-like QR modules
+          const alpha = Math.round(((168 - gray) / 48) * 255);
+          cd[i] = 0;
+          cd[i + 1] = 0;
+          cd[i + 2] = 0;
+          cd[i + 3] = alpha;
+        }
+      } else {
+        if (minC >= 232 && maxC - minC < 18) {
+          cd[i + 3] = 0;
+        } else if (minC >= 200 && maxC - minC < 22) {
+          cd[i + 3] = Math.round(((232 - minC) / 32) * 255);
+        }
+      }
+    }
+
+    cropCtx.putImageData(cropImg, 0, 0);
+    const blob = await new Promise<Blob | null>((resolve) =>
+      cropCanvas.toBlob((b) => resolve(b), 'image/png')
+    );
+    if (!blob) continue;
+    const pngBytes = new Uint8Array(await blob.arrayBuffer());
+    graphics.push({
+      x: c.x0 * pxToPt,
+      y: c.y0 * pxToPt,
+      width: swCrop * pxToPt,
+      height: shCrop * pxToPt,
+      pngBytes,
+      bboxPx: { x0: c.x0, y0: c.y0, x1: c.x1, y1: c.y1 },
+    });
+  }
+
+  return graphics;
+}
+
+/**
+ * Paint pure white over all pre-OCR graphics (QR codes, barcodes, compact logos) on `ocrCanvas`
+ * so Tesseract never tries to read them as text!
+ */
+function eraseGraphicsFromOcrCanvas(
+  ocrCanvas: HTMLCanvasElement,
+  graphics: ExtractedGraphic[]
+): void {
+  if (graphics.length === 0) return;
+  const ctx = ocrCanvas.getContext('2d');
+  if (!ctx) return;
+  ctx.save();
+  ctx.fillStyle = '#ffffff';
+  for (const g of graphics) {
+    const pad = 6;
+    ctx.fillRect(
+      Math.max(0, g.bboxPx.x0 - pad),
+      Math.max(0, g.bboxPx.y0 - pad),
+      g.bboxPx.x1 - g.bboxPx.x0 + pad * 2,
+      g.bboxPx.y1 - g.bboxPx.y0 + pad * 2
+    );
+  }
+  ctx.restore();
+}
+
+/**
+ * Extract remaining non-text, non-line graphic regions (large stamps, signatures, diagrams)
+ * from the cleaned white-paper A4 canvas while excluding all OCR text boxes, vector rules,
+ * and already-extracted pre-OCR graphics.
  */
 async function extractNonTextGraphics(
   cleanCanvas: HTMLCanvasElement,
   pxToPt: number,
   detectedRules: DetectedRulesResult,
-  textBoxesPx: Array<{ x0: number; y0: number; x1: number; y1: number }>
+  textBoxesPx: Array<{ x0: number; y0: number; x1: number; y1: number }>,
+  preOcrBoxesPx: Array<{ x0: number; y0: number; x1: number; y1: number }> = []
 ): Promise<ExtractedGraphic[]> {
   const w = cleanCanvas.width;
   const h = cleanCanvas.height;
   const { rawMask, lineConsumed, gw, gh } = detectedRules;
   if (gw === 0 || gh === 0) return [];
 
-  // Mask out OCR text boxes from a working copy for non-text graphic discovery
+  // Mask out OCR text boxes and already-extracted pre-OCR graphics
   const mask = new Uint8Array(rawMask);
-  for (const tb of textBoxesPx) {
+  for (const tb of [...textBoxesPx, ...preOcrBoxesPx]) {
     const x0 = clamp(Math.floor(tb.x0 / 2) - 2, 0, gw - 1);
     const y0 = clamp(Math.floor(tb.y0 / 2) - 2, 0, gh - 1);
     const x1 = clamp(Math.ceil(tb.x1 / 2) + 2, 0, gw - 1);
@@ -1218,6 +1824,7 @@ async function extractNonTextGraphics(
         width: swCrop * pxToPt,
         height: shCrop * pxToPt,
         pngBytes,
+        bboxPx: { x0: sx, y0: sy, x1: sx + swCrop, y1: sy + shCrop },
       });
 
       if (graphics.length >= 16) break; // safety cap
@@ -1225,6 +1832,114 @@ async function extractNonTextGraphics(
   }
 
   return graphics;
+}
+
+/**
+ * Measure the exact vertical ink span inside a segment bbox on `cleanColorCanvas`
+ * so font size is immune to Tesseract bounding-box padding jitter across columns!
+ */
+function measureInkCapHeightPt(
+  cleanCanvas: HTMLCanvasElement,
+  x0: number,
+  y0: number,
+  x1: number,
+  y1: number,
+  text: string,
+  pxToPt: number
+): number | null {
+  const w = cleanCanvas.width;
+  const h = cleanCanvas.height;
+  const ctx = cleanCanvas.getContext('2d', { willReadFrequently: true });
+  if (!ctx) return null;
+  const sx = clamp(Math.floor(x0), 0, w - 1);
+  const sy = clamp(Math.floor(y0), 0, h - 1);
+  const sw = clamp(Math.ceil(x1) - sx, 1, w - sx);
+  const sh = clamp(Math.ceil(y1) - sy, 1, h - sy);
+  if (sw < 3 || sh < 4) return null;
+
+  const data = ctx.getImageData(sx, sy, sw, sh).data;
+  // Count ink pixels per row inside the segment and ignore isolated 1px noise rows
+  const rowCounts = new Int32Array(sh);
+  for (let py = 0; py < sh; py++) {
+    let cnt = 0;
+    for (let px = 0; px < sw; px++) {
+      const i = (py * sw + px) * 4;
+      if (data[i] < 195 || data[i + 1] < 195 || data[i + 2] < 195) cnt++;
+    }
+    rowCounts[py] = cnt;
+  }
+  const minRowInk = Math.max(1, Math.min(3, Math.floor(sw * 0.015)));
+  let topInk = -1;
+  let botInk = -1;
+  for (let py = 0; py < sh; py++) {
+    if (rowCounts[py] >= minRowInk) {
+      topInk = py;
+      break;
+    }
+  }
+  for (let py = sh - 1; py >= 0; py--) {
+    if (rowCounts[py] >= minRowInk) {
+      botInk = py;
+      break;
+    }
+  }
+  if (topInk === -1 || botInk <= topInk + 2) return null;
+
+  const inkH = (botInk - topInk + 1) * pxToPt;
+  const hasCapOrAsc = /[A-ZА-ЯЁ0-9bdfhkltб()\[\]\/]/.test(text);
+  const hasDesc = /[gjpqyруфцщд,();]/.test(text);
+  if (hasCapOrAsc && hasDesc) return inkH / 0.96;
+  if (hasCapOrAsc) return inkH / 0.74;
+  return inkH / 0.55;
+}
+
+/**
+ * Snap horizontally non-overlapping columns on the same visual row (e.g. form fields & table rows
+ * slightly bowed by a physical paper fold) onto their shared median baselineY so the reconstructed
+ * electronic PDF looks 100% flat and level!
+ */
+function alignPhotoRowBaselines<
+  T extends { x: number; width: number; baselineY: number; fontSize: number }
+>(lines: T[]): void {
+  if (lines.length < 2) return;
+  const ordered = [...lines].sort((a, b) => a.baselineY - b.baselineY);
+  const rows: T[][] = [];
+
+  for (const item of ordered) {
+    let placed = false;
+    for (let r = rows.length - 1; r >= Math.max(0, rows.length - 4); r--) {
+      const row = rows[r];
+      const refY = row[0].baselineY;
+      const refFs = row[0].fontSize;
+      const tol = Math.max(5.5, Math.min(refFs, item.fontSize) * 0.65);
+      if (Math.abs(item.baselineY - refY) > tol) continue;
+      if (Math.max(refFs, item.fontSize) / Math.max(1, Math.min(refFs, item.fontSize)) > 1.4) {
+        continue;
+      }
+      // Must NOT overlap horizontally with any item already in this row
+      const overlaps = row.some(
+        (other) =>
+          item.x < other.x + other.width - 2 && item.x + item.width > other.x + 2
+      );
+      if (!overlaps) {
+        row.push(item);
+        placed = true;
+        break;
+      }
+    }
+    if (!placed) {
+      rows.push([item]);
+    }
+  }
+
+  for (const row of rows) {
+    if (row.length < 2) continue;
+    const ys = row.map((i) => i.baselineY).sort((a, b) => a - b);
+    const medY = ys[Math.floor(ys.length / 2)];
+    for (const item of row) {
+      item.baselineY = medY;
+    }
+  }
 }
 
 /**
@@ -1240,10 +1955,10 @@ function isPhotoLineBold(
 ): boolean {
   if (visual.samples < 4) return fontSize >= medianBodyFs * 1.38;
   if (pageBaselineStem !== undefined && pageBaselineStem > 0.04) {
-    // True bold headings/cells have >= 23% thicker stems than regular body text on the same photo
-    if (visual.stemRatio >= pageBaselineStem * 1.23) return true;
+    // True bold headings/cells have >= 26% thicker stems than regular body text on the same photo
+    if (visual.stemRatio >= pageBaselineStem * 1.26) return true;
     // Larger title lines (>= 1.25x body size) with moderately heavier strokes are also bold
-    if (fontSize >= medianBodyFs * 1.25 && visual.stemRatio >= pageBaselineStem * 1.1) return true;
+    if (fontSize >= medianBodyFs * 1.25 && visual.stemRatio >= pageBaselineStem * 1.12) return true;
     return false;
   }
   return isVisuallyBold(visual, pageBaselineStem);
@@ -1251,8 +1966,8 @@ function isPhotoLineBold(
 
 /**
  * Normalize minor OCR bounding-box height jitter across lines of the same visual size
- * (e.g., 10.0, 10.5, 11.0, 10.5 -> uniform 10.5pt) so paragraphs look publication-crisp
- * and automatically group into single editable paragraphs when opened in gogaPDF!
+ * (e.g., 9.5, 10.0, 10.5, 11.0 -> uniform 10.5pt) so form values & paragraphs share crisp uniform
+ * typography and automatically group into single editable paragraphs when opened in gogaPDF!
  */
 function normalizePhotoFontSizes<T extends { fontSize: number; text: string }>(lines: T[]): void {
   if (lines.length < 2) return;
@@ -1265,7 +1980,7 @@ function normalizePhotoFontSizes<T extends { fontSize: number; text: string }>(l
       continue;
     }
     const anchor = cur[0].fontSize;
-    if (line.fontSize <= anchor * 1.15 && line.fontSize - anchor <= 1.6) {
+    if (line.fontSize <= anchor * 1.18 && line.fontSize - anchor <= 2.0) {
       cur.push(line);
     } else {
       clusters.push([line]);
@@ -1422,14 +2137,52 @@ export async function buildEditablePdfFromPhotos(
       const renderScale = cleanColorCanvas.width / pageW;
       const pxToPt = 1 / renderScale;
 
-      // 2.5 Detect vector table borders/dividers BEFORE OCR and erase them from the OCR-only canvas
-      // so black table gridlines never merge with cell text or distort bounding-box heights!
+      // 2.5 Detect vector table borders/dividers & pre-OCR graphics (QR codes, barcodes, compact logos)
+      // BEFORE OCR and erase both cleanly from the OCR-only canvas so Tesseract never shreds QR codes
+      // or hallucinates text on folded divider lines!
       const detectedRules = detectVectorRules(cleanColorCanvas, pxToPt);
       eraseRulesFromOcrCanvas(ocrCanvas, detectedRules.rules, renderScale);
+      const preOcrGraphics = await detectPreOcrGraphics(cleanColorCanvas, pxToPt, detectedRules);
+      eraseGraphicsFromOcrCanvas(ocrCanvas, preOcrGraphics);
 
-      // 3. OCR on high-contrast, rule-free enhanced A4 canvas
-      const ocrResult = await worker.recognize(ocrCanvas, {}, { blocks: true, text: true });
-      const blocksData = ocrResult.data.blocks ?? [];
+      // 3. OCR on high-contrast, rule-free, QR-free enhanced A4 canvas
+      let ocrResult = await worker.recognize(ocrCanvas, {}, { blocks: true, text: true });
+      let blocksData = ocrResult.data.blocks ?? [];
+
+      // Smart script check: if the page is clearly English (many confident Latin words, zero confident
+      // Cyrillic words) yet `rus+eng` hallucinated stray Cyrillic characters (e.g. `ОЧГ` for `our`),
+      // run a fast English-only pass for crisp 100% Latin accuracy!
+      let confidentLatin = 0;
+      let confidentCyrillic = 0;
+      let hasAnyCyrillic = false;
+      for (const blk of blocksData) {
+        for (const par of blk.paragraphs ?? []) {
+          for (const ln of par.lines ?? []) {
+            for (const wd of ln.words ?? []) {
+              const wt = (wd.text || '').trim();
+              if (/[А-Яа-яЁё]/.test(wt)) {
+                hasAnyCyrillic = true;
+                if (/[А-Яа-яЁё]{3,}/.test(wt) && wd.confidence >= 58) confidentCyrillic++;
+              } else if (/[A-Za-z]{3,}/.test(wt) && wd.confidence >= 58) {
+                confidentLatin++;
+              }
+            }
+          }
+        }
+      }
+      if (
+        confidentLatin >= 8 &&
+        hasAnyCyrillic &&
+        confidentCyrillic <= Math.max(2, Math.floor(confidentLatin * 0.1))
+      ) {
+        const engWorker = await Tesseract.createWorker(['eng'], Tesseract.OEM.LSTM_ONLY);
+        try {
+          ocrResult = await engWorker.recognize(ocrCanvas, {}, { blocks: true, text: true });
+          blocksData = ocrResult.data.blocks ?? [];
+        } finally {
+          await engWorker.terminate();
+        }
+      }
 
       interface DetectedPhotoLine {
         text: string;
@@ -1450,6 +2203,40 @@ export async function buildEditablePdfFromPhotos(
 
       const detectedLines: DetectedPhotoLine[] = [];
 
+      const isRuleOrGraphicNoise = (
+        x0: number,
+        y0: number,
+        x1: number,
+        y1: number,
+        confidence: number
+      ): boolean => {
+        // Reject any segment overlapping a pre-OCR graphic (QR code / compact logo)
+        for (const g of preOcrGraphics) {
+          const ix = Math.max(0, Math.min(x1, g.bboxPx.x1) - Math.max(x0, g.bboxPx.x0));
+          const iy = Math.max(0, Math.min(y1, g.bboxPx.y1) - Math.max(y0, g.bboxPx.y0));
+          const area = Math.max(1, (x1 - x0) * (y1 - y0));
+          if ((ix * iy) / area > 0.25) return true;
+        }
+        // Reject hallucinations sitting directly on top of an erased horizontal/vertical rule
+        const gx0 = clamp(Math.floor(x0 / 2), 0, detectedRules.gw - 1);
+        const gy0 = clamp(Math.floor(y0 / 2), 0, detectedRules.gh - 1);
+        const gx1 = clamp(Math.ceil(x1 / 2), 0, detectedRules.gw - 1);
+        const gy1 = clamp(Math.ceil(y1 / 2), 0, detectedRules.gh - 1);
+        let rawInk = 0;
+        let ruleInk = 0;
+        for (let gy = gy0; gy <= gy1; gy++) {
+          const off = gy * detectedRules.gw;
+          for (let gx = gx0; gx <= gx1; gx++) {
+            if (detectedRules.rawMask[off + gx]) {
+              rawInk++;
+              if (detectedRules.lineConsumed[off + gx]) ruleInk++;
+            }
+          }
+        }
+        if (rawInk > 0 && ruleInk / rawInk > 0.5 && confidence < 78) return true;
+        return false;
+      };
+
       for (const block of blocksData) {
         for (const paragraph of block.paragraphs ?? []) {
           for (const line of paragraph.lines ?? []) {
@@ -1461,7 +2248,7 @@ export async function buildEditablePdfFromPhotos(
               return true;
             });
 
-            // Split a single Tesseract line into separate table columns whenever there's a wide horizontal gap!
+            // Split a single Tesseract line into separate table/form columns whenever there's a wide gap!
             type WordLike = (typeof rawWords)[number];
             const wordGroups: WordLike[][] = [];
             if (rawWords.length > 0) {
@@ -1536,6 +2323,7 @@ export async function buildEditablePdfFromPhotos(
               if (/^[|¦\[\]_—–\-.,:;!'`~\\\/]+$/.test(text)) continue;
               if (seg.confidence < 35 && text.length < 3) continue;
               if (seg.confidence < 25 && !/[A-Za-zА-Яа-яЁё0-9]{2,}/.test(text)) continue;
+              if (isRuleOrGraphicNoise(seg.x0, seg.y0, seg.x1, seg.y1, seg.confidence)) continue;
 
               const x = seg.x0 * pxToPt;
               const y = seg.y0 * pxToPt;
@@ -1557,42 +2345,36 @@ export async function buildEditablePdfFromPhotos(
                   ? lineBaselinePt
                   : y + height * 0.82;
 
-              // Use cap-height above baseline (immune to descenders like 'p'/'g'/'y' AND table borders!)
+              // Measure pixel-exact ink cap height (immune to Tesseract bbox padding jitter!)
+              const inkFs = measureInkCapHeightPt(
+                cleanColorCanvas,
+                seg.x0,
+                seg.y0,
+                seg.x1,
+                seg.y1,
+                text,
+                pxToPt
+              );
               const wordHeightPt = seg.wordMedH * pxToPt;
               const hasCapOrAsc = /[A-ZА-ЯЁ0-9bdfhkltб]/.test(text);
               const hasDesc = /[gjpqyруфцщд]/.test(text);
-              let rawFs: number;
+              let fallbackFs: number;
               if (lineBaselinePt !== null && hasCapOrAsc && baselineY - y >= 4) {
-                rawFs = (baselineY - y) / 0.76;
+                fallbackFs = (baselineY - y) / 0.76;
               } else if (hasCapOrAsc && hasDesc) {
-                rawFs = wordHeightPt * 0.82;
+                fallbackFs = wordHeightPt * 0.82;
               } else if (hasCapOrAsc) {
-                rawFs = wordHeightPt * 1.02;
+                fallbackFs = wordHeightPt * 1.02;
               } else {
-                rawFs = wordHeightPt * 1.2;
+                fallbackFs = wordHeightPt * 1.2;
               }
-              if (
-                line.rowAttributes?.row_height &&
-                line.rowAttributes.row_height > 4 &&
-                line.rowAttributes.row_height < seg.wordMedH * 1.45
-              ) {
-                const rowAttrFs = line.rowAttributes.row_height * pxToPt * 0.96;
-                rawFs = Math.min(rawFs, rowAttrFs * 1.15);
-              }
+              const rawFs =
+                inkFs !== null && inkFs >= 5.5 && inkFs <= 52
+                  ? inkFs
+                  : fallbackFs;
               const fontSize = Math.max(6.5, Math.min(48, Math.round(rawFs * 2) / 2));
 
               const colors = sampleBoxColors(cleanColorCanvas, renderScale, x, y, width, height);
-              const visual = measureVisualBoldness(
-                cleanColorCanvas,
-                renderScale,
-                x,
-                y,
-                width,
-                height,
-                fontSize,
-                colors.bgColor,
-                colors.textColor
-              );
               const ul = detectUnderline(
                 cleanColorCanvas,
                 renderScale,
@@ -1619,7 +2401,7 @@ export async function buildEditablePdfFromPhotos(
                 fontSize,
                 textColor: colors.textColor,
                 bgColor: colors.bgColor,
-                visual,
+                visual: { stemRatio: 0, inkDensity: 0, samples: 0 },
                 underline: ul.underlined,
                 underlineOffset: ul.underlined ? ul.offset : undefined,
                 underlineThickness: ul.underlined ? ul.thickness : undefined,
@@ -1630,10 +2412,51 @@ export async function buildEditablePdfFromPhotos(
         }
       }
 
+      // 0. Deduplicate any overlapping duplicate OCR boxes (keep the wider/longer segment)
+      for (let i = detectedLines.length - 1; i >= 0; i--) {
+        const a = detectedLines[i];
+        const areaA = Math.max(1, a.width * a.height);
+        let duplicate = false;
+        for (let j = 0; j < detectedLines.length; j++) {
+          if (i === j) continue;
+          const b = detectedLines[j];
+          const ix = Math.max(0, Math.min(a.x + a.width, b.x + b.width) - Math.max(a.x, b.x));
+          const iy = Math.max(0, Math.min(a.y + a.height, b.y + b.height) - Math.max(a.y, b.y));
+          if (ix <= 0 || iy <= 0) continue;
+          const overlapRatio = (ix * iy) / areaA;
+          if (overlapRatio > 0.45 && (b.text.length > a.text.length || (b.text.length === a.text.length && j < i))) {
+            duplicate = true;
+            break;
+          }
+        }
+        if (duplicate) detectedLines.splice(i, 1);
+      }
+
       recognizedLinesCount += detectedLines.length;
 
-      // Normalize minor per-line OCR height jitter so paragraphs share uniform typographic sizes
+      // 1. Normalize minor per-line height jitter so equal-level fields & paragraphs share uniform sizes
       normalizePhotoFontSizes(detectedLines);
+
+      // 2. Measure visual stroke thickness AFTER font-size normalization so identical-weight fields
+      //    always use the exact same fontSize denominator!
+      for (const l of detectedLines) {
+        l.visual = measureVisualBoldness(
+          cleanColorCanvas,
+          renderScale,
+          l.x,
+          l.y,
+          l.width,
+          l.height,
+          l.fontSize,
+          l.bgColor,
+          l.textColor
+        );
+      }
+
+      // 3. Snap horizontally non-overlapping columns on the same visual row to a crisp level baseline
+      if (mode === 'digital') {
+        alignPhotoRowBaselines(detectedLines);
+      }
 
       // Determine page-wide median body font size and baseline regular stroke thickness
       const bodySizes = detectedLines
@@ -1642,12 +2465,22 @@ export async function buildEditablePdfFromPhotos(
       const medianBodyFs =
         bodySizes.length > 0 ? bodySizes[Math.floor(bodySizes.length * 0.45)] : 11;
 
-      const stems = detectedLines
+      const bodyStems = detectedLines
+        .filter(
+          (l) =>
+            l.visual.samples >= 6 &&
+            l.visual.stemRatio > 0.04 &&
+            l.fontSize <= medianBodyFs * 1.25
+        )
+        .map((l) => l.visual.stemRatio)
+        .sort((a, b) => a - b);
+      const allStems = detectedLines
         .filter((l) => l.visual.samples >= 6 && l.visual.stemRatio > 0.04)
         .map((l) => l.visual.stemRatio)
         .sort((a, b) => a - b);
+      const refStems = bodyStems.length >= 3 ? bodyStems : allStems;
       const pageBaselineStem =
-        stems.length >= 3 ? stems[Math.floor(stems.length * 0.25)] : undefined;
+        refStems.length >= 3 ? refStems[Math.floor(refStems.length * 0.45)] : undefined;
 
       onProgress?.({
         pageIndex: pageIdx,
@@ -1668,15 +2501,17 @@ export async function buildEditablePdfFromPhotos(
           color: rgb(1, 1, 1),
         });
 
-        // 1. Extract & draw non-text graphics (logos, blue stamps, signatures) and pre-detected vector rules
-        const graphics = await extractNonTextGraphics(
+        // 1. Draw pre-OCR graphics (QR codes, barcodes, logos) + remaining post-OCR graphics (stamps, signatures)
+        const postGraphics = await extractNonTextGraphics(
           cleanColorCanvas,
           pxToPt,
           detectedRules,
-          detectedLines.map((l) => l.rawBboxPx)
+          detectedLines.map((l) => l.rawBboxPx),
+          preOcrGraphics.map((g) => g.bboxPx)
         );
+        const allGraphics = [...preOcrGraphics, ...postGraphics];
 
-        for (const gfx of graphics) {
+        for (const gfx of allGraphics) {
           try {
             const img = await pdfDoc.embedPng(gfx.pngBytes);
             page.drawImage(img, {
@@ -1729,15 +2564,15 @@ export async function buildEditablePdfFromPhotos(
 
           const activeFont = fontEntry.font;
 
-          // Fit-check fontSize gently ONLY if text would overflow its measured column or page edge
+          // Fit-check fontSize strictly so text NEVER overflows its original column width or right margin!
           let finalFs = l.fontSize;
           if (safeText.length >= 2) {
             const naturalW = activeFont.widthOfTextAtSize(safeText, finalFs);
-            const maxAllowedW = Math.min(l.width * 1.12, pageW - drawX - 8);
+            const maxAllowedW = Math.min(l.width * 1.03, pageW - drawX - 16);
             if (naturalW > maxAllowedW && maxAllowedW > 8) {
               finalFs = Math.max(
-                6.5,
-                Math.round(((finalFs * maxAllowedW) / naturalW) * 2) / 2
+                6.0,
+                Math.floor(((finalFs * maxAllowedW) / naturalW) * 4) / 4
               );
             }
           }

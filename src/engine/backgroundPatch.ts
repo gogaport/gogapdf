@@ -1217,11 +1217,11 @@ export function refineBlockInkBounds(
       if (isUnderlined) {
         newBot = Math.min(safeBottomLimit, Math.max(newBot, y + height));
       }
-      // Exact cover tightly hugs actual ink + 0.45pt anti-alias margin, NEVER crossing topLimit/bottomLimit!
-      coverY = Math.max(safeTopLimit, inkTopPt - 0.5);
+      // Exact cover tightly hugs actual ink + 0.85pt anti-alias margin, NEVER crossing topLimit/bottomLimit!
+      coverY = Math.max(safeTopLimit, inkTopPt - 0.85);
       coverBot = Math.min(
         safeBottomLimit,
-        isUnderlined ? Math.max(inkBotPt + 0.5, y + height + 0.3) : inkBotPt + 0.5
+        isUnderlined ? Math.max(inkBotPt + 0.85, y + height + 0.35) : inkBotPt + 0.85
       );
     }
   }
