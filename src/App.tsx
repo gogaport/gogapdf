@@ -5,6 +5,7 @@ import {
   loadFileAsPdf,
   type PDFDocumentProxy,
 } from './engine/pdfLoader';
+import { clampImageDimensions, isSafeRasterImageFile } from './engine/fileSafety';
 import { generateSamplePdf } from './engine/samplePdf';
 import { runOcrOnPage } from './engine/ocrEngine';
 import { exportEditedPdf } from './engine/pdfExporter';
@@ -125,10 +126,7 @@ export default function App() {
 
   const handleFileSelected = useCallback(
     async (file: File) => {
-      const isImage =
-        file.type.startsWith('image/') ||
-        /\.(png|jpe?g|webp|bmp)$/i.test(file.name);
-      if (isImage) {
+      if (isSafeRasterImageFile(file)) {
         handleOpenPhotoToPdf([file]);
         return;
       }
@@ -200,6 +198,10 @@ export default function App() {
 
   const handleInsertImage = useCallback(
     (file: File) => {
+      if (!isSafeRasterImageFile(file)) {
+        addToast(getT(useEditorStore.getState().locale).loadError, 'error');
+        return;
+      }
       const reader = new FileReader();
       reader.onload = () => {
         const dataUrl = reader.result as string;
@@ -213,24 +215,30 @@ export default function App() {
           const pageMeta = curPages[idx];
           if (!pageMeta) return;
 
-          const aspect = img.naturalWidth / Math.max(1, img.naturalHeight);
+          const { width: safeW, height: safeH } = clampImageDimensions(
+            img.naturalWidth,
+            img.naturalHeight,
+            4096
+          );
+          const aspect = safeW / Math.max(1, safeH);
           const maxW = Math.min(220, pageMeta.width * 0.42);
-          const w = Math.max(60, Math.min(maxW, img.naturalWidth));
+          const w = Math.max(60, Math.min(maxW, safeW));
           const h = w / aspect;
 
+          const wasScaled = safeW !== img.naturalWidth || safeH !== img.naturalHeight;
           const isJpeg = file.type === 'image/jpeg' || file.type === 'image/jpg';
           let finalUrl = dataUrl;
           let mimeType: 'image/png' | 'image/jpeg' = isJpeg
             ? 'image/jpeg'
             : 'image/png';
 
-          if (file.type !== 'image/png' && !isJpeg) {
+          if (wasScaled || (file.type !== 'image/png' && !isJpeg)) {
             const c = document.createElement('canvas');
-            c.width = img.naturalWidth;
-            c.height = img.naturalHeight;
+            c.width = safeW;
+            c.height = safeH;
             const ctx = c.getContext('2d');
             if (ctx) {
-              ctx.drawImage(img, 0, 0);
+              ctx.drawImage(img, 0, 0, safeW, safeH);
               finalUrl = c.toDataURL('image/png');
               mimeType = 'image/png';
             }
@@ -254,7 +262,7 @@ export default function App() {
       };
       reader.readAsDataURL(file);
     },
-    [addOverlay, setTool]
+    [addOverlay, addToast, setTool]
   );
 
   const handleInsertSignature = useCallback(
@@ -510,11 +518,8 @@ export default function App() {
         if (!files || files.length === 0) return;
         const list = Array.from(files);
         const first = list[0];
-        const isImage =
-          first.type.startsWith('image/') ||
-          /\.(png|jpe?g|webp|bmp)$/i.test(first.name);
-        if (isImage) {
-          handleOpenPhotoToPdf(list);
+        if (isSafeRasterImageFile(first)) {
+          handleOpenPhotoToPdf(list.filter(isSafeRasterImageFile));
         } else {
           handleFileSelected(first);
         }

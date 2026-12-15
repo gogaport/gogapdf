@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { Trash2, Upload, X } from 'lucide-react';
 import { useEditorStore } from '../store/editorStore';
 import { getT } from '../i18n/translations';
+import { clampImageDimensions, isSafeRasterImageFile } from '../engine/fileSafety';
 
 const STORAGE_KEY = 'gogapdf-saved-signatures';
 const INK_COLORS = ['#0f172a', '#1d4ed8', '#1e3a8a'];
@@ -189,19 +190,25 @@ export const SignatureModal: React.FC<SignatureModalProps> = ({ onConfirm }) => 
   };
 
   const handleUpload = (file: File) => {
+    if (!isSafeRasterImageFile(file)) return;
     const reader = new FileReader();
     reader.onload = () => {
       const dataUrl = reader.result as string;
       const img = new Image();
       img.onload = () => {
-        const aspect = img.naturalWidth / Math.max(1, img.naturalHeight);
-        // Normalize to PNG data URL
+        const { width: safeW, height: safeH } = clampImageDimensions(
+          img.naturalWidth,
+          img.naturalHeight,
+          1600
+        );
+        const aspect = safeW / Math.max(1, safeH);
+        // Normalize to bounded PNG data URL
         const c = document.createElement('canvas');
-        c.width = img.naturalWidth;
-        c.height = img.naturalHeight;
+        c.width = safeW;
+        c.height = safeH;
         const ctx = c.getContext('2d');
         if (!ctx) return;
-        ctx.drawImage(img, 0, 0);
+        ctx.drawImage(img, 0, 0, safeW, safeH);
         const pngUrl = c.toDataURL('image/png');
         setSaved((prev) => saveSignatureToStorage(pngUrl, prev));
         onConfirm(pngUrl, aspect);

@@ -26,6 +26,7 @@ import {
 } from '../engine/photoToPdf';
 import { useEditorStore } from '../store/editorStore';
 import { getT } from '../i18n/translations';
+import { isSafeRasterImageFile } from '../engine/fileSafety';
 
 interface PhotoToPdfModalProps {
   open: boolean;
@@ -77,9 +78,7 @@ export const PhotoToPdfModal: React.FC<PhotoToPdfModalProps> = ({
 
   const addImageFiles = useCallback(
     async (files: FileList | File[]) => {
-      const list = Array.from(files).filter(
-        (f) => f.type.startsWith('image/') || /\.(png|jpe?g|webp|bmp)$/i.test(f.name)
-      );
+      const list = Array.from(files).filter(isSafeRasterImageFile);
       if (list.length === 0) return;
 
       setIsLoadingPhotos(true);
@@ -308,7 +307,7 @@ export const PhotoToPdfModal: React.FC<PhotoToPdfModalProps> = ({
         <input
           ref={cameraInputRef}
           type="file"
-          accept="image/*"
+          accept="image/jpeg,image/png,image/webp,image/bmp"
           capture="environment"
           className="hidden"
           onChange={(e) => {

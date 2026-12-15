@@ -2,6 +2,7 @@ import React, { useRef, useState } from 'react';
 import { Camera, FileUp, Moon, Sun } from 'lucide-react';
 import { useEditorStore } from '../store/editorStore';
 import { getT } from '../i18n/translations';
+import { isSafeRasterImageFile } from '../engine/fileSafety';
 
 interface DropzoneProps {
   onFileSelected: (file: File) => void;
@@ -29,11 +30,8 @@ export const Dropzone: React.FC<DropzoneProps> = ({
     if (!files || files.length === 0) return;
     const list = Array.from(files);
     const first = list[0];
-    const isImage =
-      first.type.startsWith('image/') ||
-      /\.(png|jpe?g|webp|bmp)$/i.test(first.name);
-    if (isImage) {
-      onOpenPhotoToPdf(list);
+    if (isSafeRasterImageFile(first)) {
+      onOpenPhotoToPdf(list.filter(isSafeRasterImageFile));
     } else {
       onFileSelected(first);
     }
