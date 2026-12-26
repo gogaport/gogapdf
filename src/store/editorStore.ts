@@ -20,6 +20,7 @@ import {
 import { clearFontMetricsCache } from '../engine/fontManager';
 import { onWebFontLoaded } from '../engine/webFontLoader';
 import { getRotatedBoxAabb } from '../engine/textGeometry';
+import { remapPageRecord, rotateBoxCoords } from '../engine/pageRange';
 
 const MAX_HISTORY = 60;
 
@@ -86,6 +87,7 @@ interface EditorState {
   overlays: Record<number, OverlayItem[]>;
   documentFonts: DocumentFontInfo[];
   fontRevision: number;
+  structuralEditsCount: number;
 
   // UI & Tools
   tool: ToolType;
@@ -126,6 +128,19 @@ interface EditorState {
   closeDocument: () => void;
   setPageTextBlocks: (pageIndex: number, blocks: TextBlock[], isLikelyScan: boolean) => void;
   appendOcrBlocks: (pageIndex: number, blocks: TextBlock[]) => void;
+  applyPageOrder: (
+    rawPdfBytes: Uint8Array,
+    newPages: PageMeta[],
+    oldIndexOrder: number[],
+    nextActivePageIndex?: number
+  ) => void;
+  applyPageRotation: (
+    rawPdfBytes: Uint8Array,
+    pageIndex: number,
+    updatedMeta: PageMeta,
+    deltaDegrees: 90 | -90,
+    overlaysAlreadyBaked?: boolean
+  ) => void;
 
   // Edits (with history)
   commitHistory: () => void;
@@ -168,6 +183,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
   overlays: {},
   documentFonts: [],
   fontRevision: 0,
+  structuralEditsCount: 0,
 
   tool: 'select',
   zoom: 1.15,
@@ -246,6 +262,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
       textBlocks: {},
       overlays: {},
       documentFonts: [],
+      structuralEditsCount: 0,
       tool: 'select',
       selection: null,
       editingId: null,
@@ -268,10 +285,109 @@ export const useEditorStore = create<EditorState>((set, get) => ({
       textBlocks: {},
       overlays: {},
       documentFonts: [],
+      structuralEditsCount: 0,
       selection: null,
       editingId: null,
       past: [],
       future: [],
+    });
+  },
+
+  applyPageOrder: (rawPdfBytes, newPages, oldIndexOrder, nextActivePageIndex) => {
+    clearPageCanvases();
+    const s = get();
+    const remappedBlocks = remapPageRecord(
+      s.textBlocks,
+      oldIndexOrder,
+      (block, newPageIndex) => ({ ...block, pageIndex: newPageIndex })
+    );
+    const remappedOverlays = remapPageRecord(
+      s.overlays,
+      oldIndexOrder,
+      (item, newPageIndex) => ({ ...item, pageIndex: newPageIndex })
+    );
+    const mergedPages = newPages.map((meta, newIdx) => {
+      const oldIdx = oldIndexOrder[newIdx];
+      const prevMeta = oldIdx >= 0 ? s.pages[oldIdx] : undefined;
+      return prevMeta
+        ? {
+            ...meta,
+            pageIndex: newIdx,
+            isLikelyScan: prevMeta.isLikelyScan,
+            ocrDone: prevMeta.ocrDone,
+            textCount: remappedBlocks[newIdx]?.length ?? prevMeta.textCount,
+          }
+        : { ...meta, pageIndex: newIdx };
+    });
+
+    const clampedActive =
+      nextActivePageIndex !== undefined
+        ? Math.max(0, Math.min(mergedPages.length - 1, nextActivePageIndex))
+        : Math.max(0, Math.min(mergedPages.length - 1, s.activePageIndex));
+
+    set({
+      rawPdfBytes,
+      pages: mergedPages,
+      textBlocks: remappedBlocks,
+      overlays: remappedOverlays,
+      activePageIndex: clampedActive,
+      selection: null,
+      editingId: null,
+      past: [],
+      future: [],
+      structuralEditsCount: s.structuralEditsCount + 1,
+    });
+  },
+
+  applyPageRotation: (
+    rawPdfBytes,
+    pageIndex,
+    updatedMeta,
+    deltaDegrees,
+    overlaysAlreadyBaked = false
+  ) => {
+    clearPageCanvases();
+    const s = get();
+    const prevMeta = s.pages[pageIndex];
+    const nextTextBlocks = { ...s.textBlocks };
+    // Clear cached textBlocks on the rotated page so PageCanvas extracts fresh rotated coordinates
+    delete nextTextBlocks[pageIndex];
+
+    const nextOverlays = { ...s.overlays };
+    if (overlaysAlreadyBaked) {
+      delete nextOverlays[pageIndex];
+    } else if (prevMeta && nextOverlays[pageIndex]?.length) {
+      nextOverlays[pageIndex] = nextOverlays[pageIndex].map((item) => {
+        const rotated = rotateBoxCoords(
+          { x: item.x, y: item.y, width: item.width, height: item.height },
+          prevMeta.width,
+          prevMeta.height,
+          deltaDegrees
+        );
+        return {
+          ...item,
+          x: rotated.x,
+          y: rotated.y,
+          width: item.kind === 'image' ? item.width : rotated.width,
+          height: item.kind === 'image' ? item.height : rotated.height,
+        } as OverlayItem;
+      });
+    }
+
+    set({
+      rawPdfBytes,
+      pages: s.pages.map((p) =>
+        p.pageIndex === pageIndex
+          ? { ...updatedMeta, pageIndex, isLikelyScan: false, ocrDone: false, textCount: 0 }
+          : p
+      ),
+      textBlocks: nextTextBlocks,
+      overlays: nextOverlays,
+      selection: null,
+      editingId: null,
+      past: [],
+      future: [],
+      structuralEditsCount: s.structuralEditsCount + 1,
     });
   },
 
@@ -567,7 +683,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
 
   getEditsCount: () => {
     const s = get();
-    let count = 0;
+    let count = s.structuralEditsCount;
     for (const list of Object.values(s.textBlocks)) {
       for (const b of list) {
         if (b.isModified || b.isDeleted) count++;

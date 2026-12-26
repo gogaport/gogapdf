@@ -1,5 +1,5 @@
 import React, { useRef, useState } from 'react';
-import { Camera, FileUp, Moon, Sun } from 'lucide-react';
+import { Camera, FileDiff, FileUp, Moon, Sun } from 'lucide-react';
 import { useEditorStore } from '../store/editorStore';
 import { getT } from '../i18n/translations';
 import { isSafeRasterImageFile } from '../engine/fileSafety';
@@ -7,6 +7,7 @@ import { isSafeRasterImageFile } from '../engine/fileSafety';
 interface DropzoneProps {
   onFileSelected: (file: File) => void;
   onOpenPhotoToPdf: (files?: File[]) => void;
+  onOpenCompare: () => void;
   onTrySample: () => void;
   isLoading: boolean;
 }
@@ -14,6 +15,7 @@ interface DropzoneProps {
 export const Dropzone: React.FC<DropzoneProps> = ({
   onFileSelected,
   onOpenPhotoToPdf,
+  onOpenCompare,
   onTrySample,
   isLoading,
 }) => {
@@ -170,6 +172,16 @@ export const Dropzone: React.FC<DropzoneProps> = ({
             <button
               type="button"
               disabled={isLoading}
+              onClick={onOpenCompare}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-md border border-zinc-300 dark:border-[#3f3f46] bg-white dark:bg-[#18181c] hover:bg-zinc-100 dark:hover:bg-[#27272a] text-zinc-900 dark:text-[#fafafa] text-xs font-medium transition-colors cursor-pointer disabled:opacity-50"
+            >
+              <FileDiff className="w-3.5 h-3.5 text-zinc-500 dark:text-[#a1a1aa]" />
+              <span>{t.compareBtn}</span>
+            </button>
+
+            <button
+              type="button"
+              disabled={isLoading}
               onClick={onTrySample}
               className="px-3.5 py-2 rounded-md border border-zinc-200 dark:border-[#27272a] bg-transparent dark:bg-white/[0.03] hover:bg-zinc-100 dark:hover:bg-[#18181c] dark:hover:border-[#3f3f46] text-zinc-700 dark:text-[#a1a1aa] dark:hover:text-white text-xs font-medium transition-colors cursor-pointer disabled:opacity-50"
             >
@@ -210,6 +222,14 @@ export const Dropzone: React.FC<DropzoneProps> = ({
             </dt>
             <dd className="text-zinc-500 dark:text-[#a1a1aa] leading-relaxed">
               {t.featToolsDesc}
+            </dd>
+          </div>
+          <div className="py-2.5 flex flex-col sm:flex-row sm:items-baseline gap-0.5 sm:gap-4">
+            <dt className="sm:w-32 shrink-0 font-medium text-zinc-800 dark:text-[#fafafa]">
+              {t.featDiffTitle}
+            </dt>
+            <dd className="text-zinc-500 dark:text-[#a1a1aa] leading-relaxed">
+              {t.featDiffDesc}
             </dd>
           </div>
         </dl>

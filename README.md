@@ -11,7 +11,10 @@ Free, private, browser-based PDF editor — edit text in digital PDFs and scanne
 
 - **Редактирование текста в цифровых PDF:** клик по любой строке открывает inline-редактирование с автоподбором шрифта (Arial, Times New Roman, Noto Sans, Georgia, Courier с полной кириллицей), жирности, курсива, размера, цвета и фона. Смешанные стили в одной строке разделяются автоматически.
 - **OCR для сканов и фото:** ленивый запуск Tesseract.js (`rus + eng`), автоопределение жирных заголовков и сглаженное восстановление фона бумаги (inpainting) вместо белых заплаток.
-- **Инструменты поверх PDF:** новый текст, замазка (Whiteout) с автопипеткой фона, вставка изображений (PNG/JPG/WebP) и рисование/загрузка подписей.
+- **Операции со страницами:** перетаскивание (drag-and-drop) для смены порядка, поворот на 90°, удаление, объединение (Merge) нескольких PDF и извлечение нужных страниц (Split) по диапазону `1-3, 5`.
+- **Сжатие PDF и экспорт страниц:** пресеты сжатия «До 2 МБ (Госуслуги / почта)», «Сбалансированное», «Минимальный размер» и свой лимит в МБ с автоподбором качества/DPI, а также экспорт страниц в `PNG`/`JPG` (`150/200/300 DPI`) с автоматической упаковкой нескольких страниц в `.zip`.
+- **Сравнение двух PDF (Visual & Text Diff):** подсветка всех отличий текста, чисел и дат (LCS-diff) + попиксельное визуальное сравнение в режимах «Наложение» и «Рядом».
+- **Подписи, печати и реквизиты:** рисование/загрузка подписи, загрузка фото печати с автоудалением белого фона, генератор круглых и прямоугольных печатей и библиотека реквизитов (`localStorage`) с динамической датой `DD.MM.YYYY`.
 - **Удобство:** светлая и тёмная темы, переключатель `RU / EN`, `Undo / Redo`, зум (`Ctrl + колесо`), миниатюры страниц, экспорт чистого PDF.
 
 </details>
@@ -23,7 +26,10 @@ Free, private, browser-based PDF editor — edit text in digital PDFs and scanne
 - **Inline PDF text editing** — click any text run to edit words or numbers directly on the page while leaving untouched parts of the document lossless.
 - **Accurate style & weight preservation** — 4-layer font detection (embedded OpenType `head`/`OS/2`/`post`/`hmtx`/`name` binary inspection, PDF.js font metadata, `Fill+Stroke` / double-strike fake-bold detection, and visual stroke-width measurement) with 5 bundled Cyrillic + Latin TTF families (`Liberation Sans/Serif/Mono` + `Noto Sans/Serif`) and automatic glyph fallback for currency symbols (`₽`, `₸`).
 - **Client-side OCR for scans & photos** — drop a scanned PDF or an image (`PNG`, `JPG`, `WebP`) to recognize Russian and English text via lazy-loaded `Tesseract.js` (WASM) with edge-interpolated background inpainting so edits blend naturally into off-white or textured paper.
-- **Annotations & overlays** — add new text boxes, auto-color-matched whiteout/redaction rectangles, images/stamps, and smooth drawn or uploaded signatures (saved locally in `localStorage`).
+- **Page operations (Merge, Split, Reorder, Rotate, Delete)** — drag-and-drop thumbnail reordering, 90° CW/CCW rotation, page deletion, multi-file PDF merging, and range-based page extraction (`1-3, 5`) with full synchronization of per-page edits and overlays.
+- **Compress PDF & Export pages to PNG/JPG** — target-size compression presets (including under 2 MB for portals/email, balanced, minimal, and custom MB limit) with iterative DPI/JPEG calibration, plus 150/200/300 DPI page export to `.png`/`.jpg` or a single client-side `.zip` archive.
+- **Visual & Text PDF Diff** — compare two PDFs side by side or with vivid magenta/red pixel diff overlays alongside a word/number LCS text diff summary and page navigation.
+- **Signatures, stamps & requisites (`localStorage`)** — draw or upload signatures, strip paper background automatically from rubber stamp photos with live threshold control, generate crisp circular/rectangular stamps, and insert reusable text presets or today's date (`DD.MM.YYYY`) in one click.
 - **100% local & private** — static SPA with zero backend; files never leave the user's device.
 - **Minimal UI** — light and dark themes, `RU / EN` language switch, undo/redo history, multi-page thumbnail sidebar, zoom controls, and built-in sample PDFs for instant testing.
 
@@ -34,7 +40,7 @@ Free, private, browser-based PDF editor — edit text in digital PDFs and scanne
 | `V` | Select / Edit text |
 | `T` | Add new text |
 | `W` | Whiteout / Redact |
-| `S` | Open signature dialog |
+| `S` | Open signature, stamps & requisites dialog |
 | `Delete` / `Backspace` | Delete selected block or overlay |
 | `Ctrl+Z` / `Ctrl+Shift+Z` | Undo / Redo |
 | `Ctrl+S` | Download edited PDF |
